@@ -1,0 +1,2363 @@
+//! Architectural Building Mapper: maps an ISO-10303-21 [`StepGraph`] (IFC2x3, IFC4, IFC4.3)
+//! into a [`CanonicalDocument`], per-element 3D meshes, lossless pass-through entities,
+//! and a bilingual [`FileReport`].
+
+use crate::geometry::{
+    build_wall_mesh_with_openings, clean_ring_2d, extract_primary_extrusion,
+    extract_product_axis_curves, extract_product_mesh, mesh_to_faceset, signed_area_2d,
+};
+use crate::guid::{decompress_guid, deterministic_uuid};
+use crate::model::{
+    polygon_to_curves, BilingualText, CanonicalDocument, Confidence, Curve2, EntityRefRecord,
+    FileReport, Flight, FreeShape, JoinEnd, JoinKind, Layer, Lock, LockReason, Mesh3D, Opening,
+    OpeningKind, PassThroughEntity, PassThroughStore, Railing, ReportItem, ReportStatus, Roof,
+    RoofForm, Slab, Space, SpaceBoundarySide, SpaceWallBoundary, Stair, Storey, Swing, Transform2,
+    Val, ValueSource, Wall, WallJoin, WallRole,
+};
+use crate::placement::{extract_survey_offset, resolve_local_placement, sub3, Mat4};
+use crate::step::{is_ifc_root_entity, StepEntity, StepGraph, StepValue};
+use crate::units::UnitContext;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use uuid::Uuid;
+
+pub const IFC4X3_WARNING_HE: &str = "גרסת IFC 4.3 נתמכת ברמת ניסוי מוקדמת";
+pub const IFC4X3_WARNING_EN: &str = "IFC 4.3 opened with experimental coverage note";
+
+/// Output of reading and mapping an IFC STEP graph.
+#[derive(Debug, Clone)]
+pub struct MappedIfc {
+    pub document: CanonicalDocument,
+    pub report: FileReport,
+    /// Tessellated 3D meshes keyed by canonical element `Uuid`.
+    pub meshes: BTreeMap<Uuid, Mesh3D>,
+}
+
+#[derive(Debug, Default)]
+struct PropertyIndex {
+    /// `element_step_id -> pset_name_upper -> prop_name_upper -> StepValue`
+    psets: HashMap<u64, HashMap<String, HashMap<String, StepValue>>>,
+    /// `element_step_id -> qty_name_upper -> f64 (already in SI m / m^2 / m^3)`
+    quantities: HashMap<u64, HashMap<String, f64>>,
+    /// IDs of `IfcPropertySet`, `IfcElementQuantity`, and `IfcRelDefinesByProperties` consumed as architectural psets
+    consumed_pset_ids: HashSet<u64>,
+}
+
+impl PropertyIndex {
+    fn build(graph: &StepGraph, units: &UnitContext) -> Self {
+        let mut idx = Self::default();
+
+        // 1. Type-level property sets via `IfcRelDefinesByType`
+        for rel in graph.entities_of_type("IFCRELDEFINESBYTYPE") {
+            let Some(related) = rel.arg(4).and_then(|v| v.as_ref_list()) else {
+                continue;
+            };
+            let Some(type_id) = rel.arg(5).and_then(|v| v.as_ref()) else {
+                continue;
+            };
+            let Some(type_ent) = graph.get(type_id) else {
+                continue;
+            };
+            if let Some(pset_ids) = type_ent.arg(5).and_then(|v| v.as_ref_list()) {
+                for pid in pset_ids {
+                    for obj_id in &related {
+                        idx.ingest_definition(graph, *obj_id, pid, units, None);
+                    }
+                }
+            }
+        }
+
+        // 2. Instance-level property sets & quantities via `IfcRelDefinesByProperties`
+        // (processed second so instance properties override type defaults)
+        for rel in graph.entities_of_type("IFCRELDEFINESBYPROPERTIES") {
+            let Some(related) = rel.arg(4).and_then(|v| v.as_ref_list()) else {
+                continue;
+            };
+            let Some(def_id) = rel.arg(5).and_then(|v| v.as_ref()) else {
+                continue;
+            };
+            for obj_id in &related {
+                idx.ingest_definition(graph, *obj_id, def_id, units, Some(rel.id));
+            }
+        }
+
+        idx
+    }
+
+    fn ingest_definition(
+        &mut self,
+        graph: &StepGraph,
+        target_id: u64,
+        def_id: u64,
+        units: &UnitContext,
+        rel_id: Option<u64>,
+    ) {
+        let Some(def) = graph.get(def_id) else {
+            return;
+        };
+        match def.entity_type.as_str() {
+            "IFCPROPERTYSET" => {
+                let pset_name = def
+                    .arg(2)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                let is_standard_arch_pset = matches!(
+                    pset_name.as_str(),
+                    "PSET_WALLCOMMON"
+                        | "PSET_DOORCOMMON"
+                        | "PSET_WINDOWCOMMON"
+                        | "PSET_SLABCOMMON"
+                        | "PSET_ROOFCOMMON"
+                        | "PSET_STAIRCOMMON"
+                        | "PSET_STAIRFLIGHTCOMMON"
+                        | "PSET_SPACECOMMON"
+                        | "PSET_MRFIXSOURCE"
+                );
+                if is_standard_arch_pset {
+                    self.consumed_pset_ids.insert(def_id);
+                    if let Some(rid) = rel_id {
+                        self.consumed_pset_ids.insert(rid);
+                    }
+                }
+                if let Some(prop_ids) = def.arg(4).and_then(|v| v.as_ref_list()) {
+                    let pmap = self
+                        .psets
+                        .entry(target_id)
+                        .or_default()
+                        .entry(pset_name)
+                        .or_default();
+                    for pid in prop_ids {
+                        if let Some(p_ent) = graph.get(pid) {
+                            if is_standard_arch_pset {
+                                self.consumed_pset_ids.insert(pid);
+                            }
+                            if p_ent.entity_type == "IFCPROPERTYSINGLEVALUE" {
+                                if let (Some(pname), Some(pval)) =
+                                    (p_ent.arg(0).and_then(|v| v.as_str()), p_ent.arg(2))
+                                {
+                                    if !pval.is_null() {
+                                        pmap.insert(
+                                            pname.trim().to_ascii_uppercase(),
+                                            pval.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "IFCELEMENTQUANTITY" => {
+                self.consumed_pset_ids.insert(def_id);
+                if let Some(rid) = rel_id {
+                    self.consumed_pset_ids.insert(rid);
+                }
+                if let Some(qty_ids) = def.arg(5).and_then(|v| v.as_ref_list()) {
+                    let qmap = self.quantities.entry(target_id).or_default();
+                    for qid in qty_ids {
+                        if let Some(q_ent) = graph.get(qid) {
+                            self.consumed_pset_ids.insert(qid);
+                            let Some(qname) = q_ent.arg(0).and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let val_opt = match q_ent.entity_type.as_str() {
+                                "IFCQUANTITYLENGTH" => q_ent
+                                    .arg(3)
+                                    .and_then(|v| v.as_f64())
+                                    .map(|v| v * units.length_to_m),
+                                "IFCQUANTITYAREA" => q_ent
+                                    .arg(3)
+                                    .and_then(|v| v.as_f64())
+                                    .map(|v| v * units.area_to_m2),
+                                "IFCQUANTITYVOLUME" => q_ent
+                                    .arg(3)
+                                    .and_then(|v| v.as_f64())
+                                    .map(|v| v * units.volume_to_m3),
+                                "IFCQUANTITYCOUNT" | "IFCQUANTITYNUMBER" => {
+                                    q_ent.arg(3).and_then(|v| v.as_f64())
+                                }
+                                _ => None,
+                            };
+                            if let Some(val) = val_opt {
+                                qmap.insert(qname.trim().to_ascii_uppercase(), val);
+                            }
+                        }
+                    }
+                }
+            }
+            "IFCDOORLININGPROPERTIES" => {
+                // Note: IfcDoorLiningProperties carries lining thickness, NOT explicit ClearWidth unless explicitly stated in Pset_DoorCommon.
+            }
+            _ => {}
+        }
+    }
+
+    fn get_prop(&self, elem_id: u64, pset: &str, prop: &str) -> Option<&StepValue> {
+        self.psets
+            .get(&elem_id)?
+            .get(&pset.to_ascii_uppercase())?
+            .get(&prop.to_ascii_uppercase())
+    }
+
+    fn get_any_prop(&self, elem_id: u64, prop: &str) -> Option<&StepValue> {
+        let key = prop.to_ascii_uppercase();
+        for pmap in self.psets.get(&elem_id)?.values() {
+            if let Some(v) = pmap.get(&key) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_quantity(&self, elem_id: u64, qty_name: &str) -> Option<f64> {
+        self.quantities
+            .get(&elem_id)?
+            .get(&qty_name.to_ascii_uppercase())
+            .copied()
+    }
+}
+
+/// Map a parsed [`StepGraph`] into a [`MappedIfc`] containing [`CanonicalDocument`],
+/// [`FileReport`], and 3D [`Mesh3D`] buffers.
+pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
+    let schema = graph.header.primary_schema();
+    let raw_schema = if graph.header.primary_schema_raw().is_empty() {
+        schema.canonical_label().to_string()
+    } else {
+        graph.header.primary_schema_raw().to_string()
+    };
+
+    let mut report = FileReport::new(raw_schema.clone(), "read");
+    if schema.is_ifc4x3() {
+        report
+            .warnings
+            .push(format!("{IFC4X3_WARNING_HE} | {IFC4X3_WARNING_EN}"));
+        report.items.push(ReportItem {
+            status: ReportStatus::Approximated,
+            handle: "FILE_SCHEMA".to_string(),
+            entity_type: raw_schema.clone(),
+            sheet: None,
+            message_he: IFC4X3_WARNING_HE.to_string(),
+            message_en: IFC4X3_WARNING_EN.to_string(),
+        });
+    }
+
+    let units = UnitContext::from_graph(graph);
+    let (survey_offset, rebase_site) = extract_survey_offset(graph, &units);
+    let rebase_vec = if rebase_site {
+        survey_offset
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let prop_idx = PropertyIndex::build(graph, &units);
+
+    let mut doc = CanonicalDocument {
+        units: "m".to_string(),
+        survey_offset,
+        layers: extract_presentation_layers(graph),
+        ..CanonicalDocument::default()
+    };
+
+    let mut used_uuids: HashSet<Uuid> = HashSet::new();
+    fn alloc_entity_uuid(
+        used_uuids: &mut HashSet<Uuid>,
+        ent: &StepEntity,
+    ) -> (Uuid, Option<String>) {
+        let raw_guid = ent.global_id().map(ToOwned::to_owned);
+        if let Some(ref g) = raw_guid {
+            if let Ok(u) = decompress_guid(g) {
+                if used_uuids.insert(u) {
+                    return (u, Some(g.clone()));
+                }
+            }
+        }
+        let fallback = deterministic_uuid(&format!("ifc-step-{}", ent.id));
+        used_uuids.insert(fallback);
+        (fallback, raw_guid)
+    }
+
+    // Project / Site / Building metadata
+    if let Some(proj) = graph.entities_of_type("IFCPROJECT").next() {
+        doc.building.project_name = proj
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .or_else(|| proj.arg(5).and_then(|v| v.as_str()))
+            .unwrap_or("Project")
+            .to_string();
+        doc.building.project_ifc_guid = proj.global_id().map(ToOwned::to_owned);
+    }
+    if let Some(site) = graph.entities_of_type("IFCSITE").next() {
+        doc.building.site_name = site
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .unwrap_or("Site")
+            .to_string();
+        doc.building.site_ifc_guid = site.global_id().map(ToOwned::to_owned);
+    }
+    if let Some(bldg) = graph.entities_of_type("IFCBUILDING").next() {
+        doc.building.building_name = bldg
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .unwrap_or("Building")
+            .to_string();
+        doc.building.building_ifc_guid = bldg.global_id().map(ToOwned::to_owned);
+    }
+
+    // Spatial aggregation & containment maps
+    // `agg_parent`: child_id -> parent_id (`IfcRelAggregates`)
+    // `agg_children`: parent_id -> Vec<child_id>
+    let mut agg_parent: HashMap<u64, u64> = HashMap::new();
+    let mut agg_children: HashMap<u64, Vec<u64>> = HashMap::new();
+    for rel in graph.entities_of_type("IFCRELAGGREGATES") {
+        if let (Some(parent_id), Some(children)) = (
+            rel.arg(4).and_then(|v| v.as_ref()),
+            rel.arg(5).and_then(|v| v.as_ref_list()),
+        ) {
+            for cid in children {
+                agg_parent.insert(cid, parent_id);
+                agg_children.entry(parent_id).or_default().push(cid);
+            }
+        }
+    }
+
+    // `contained_in`: element_id -> spatial_structure_id (`IfcRelContainedInSpatialStructure`)
+    let mut contained_in: HashMap<u64, u64> = HashMap::new();
+    for rel in graph.entities_of_type("IFCRELCONTAINEDINSPATIALSTRUCTURE") {
+        if let (Some(elements), Some(spatial_id)) = (
+            rel.arg(4).and_then(|v| v.as_ref_list()),
+            rel.arg(5).and_then(|v| v.as_ref()),
+        ) {
+            for eid in elements {
+                contained_in.insert(eid, spatial_id);
+            }
+        }
+    }
+
+    // 1. Storeys (`IfcBuildingStorey`)
+    let mut raw_storeys: Vec<(&StepEntity, f64)> = graph
+        .entities_of_type("IFCBUILDINGSTOREY")
+        .map(|st| {
+            let world_mat = element_world_mat(graph, st, &units, rebase_vec);
+            let attr_elev = st
+                .arg(9)
+                .and_then(|v| v.as_f64())
+                .map(|e| e * units.length_to_m);
+            let elev = attr_elev.unwrap_or_else(|| world_mat.translation()[2]);
+            (st, elev)
+        })
+        .collect();
+    raw_storeys.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut storey_step_to_uuid: HashMap<u64, Uuid> = HashMap::new();
+    let mut storey_elev_by_uuid: HashMap<Uuid, f64> = HashMap::new();
+
+    if raw_storeys.is_empty() {
+        // Synthesize a single default ground storey if an export omitted `IfcBuildingStorey`
+        let sid = deterministic_uuid("synthetic-ground-storey");
+        used_uuids.insert(sid);
+        doc.building.storeys.push(Storey {
+            id: sid,
+            name: BilingualText {
+                he: "קומת קרקע".to_string(),
+                en: "Ground Floor".to_string(),
+            },
+            order: 0,
+            elevation: Val::defaulted(0.0, "No IfcBuildingStorey present in file"),
+            floor_to_floor: Val::defaulted(3.0, "Default storey height (no storey height in IFC)"),
+            plan_transform: Transform2::default(),
+            heights_confirmed: false,
+            refs: Vec::new(),
+        });
+        storey_elev_by_uuid.insert(sid, 0.0);
+    } else {
+        for (idx, &(st_ent, elev)) in raw_storeys.iter().enumerate() {
+            let (st_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, st_ent);
+            let raw_name = st_ent.arg(2).and_then(|v| v.as_str()).unwrap_or("");
+            let long_name = st_ent.arg(7).and_then(|v| v.as_str()).unwrap_or("");
+            let name = make_bilingual_storey_name(raw_name, long_name, idx);
+
+            let (h_src, h_conf) = read_mrfix_height_provenance(&prop_idx, st_ent.id)
+                .unwrap_or((ValueSource::Import, Confidence::High));
+
+            let explicit_qty_h = prop_idx
+                .get_quantity(st_ent.id, "GROSSHEIGHT")
+                .or_else(|| prop_idx.get_quantity(st_ent.id, "NETHEIGHT"));
+            let next_diff = raw_storeys
+                .get(idx + 1)
+                .map(|(_, next_e)| next_e - elev)
+                .filter(|&d| d > 0.5);
+
+            let (f2f_val, confirmed) = if let Some(qh) = explicit_qty_h {
+                (Val::new(qh, h_src, h_conf), h_src != ValueSource::Default)
+            } else if let Some(diff) = next_diff {
+                (
+                    Val::new(diff, h_src, h_conf).with_reason("Derived from next storey elevation"),
+                    h_src != ValueSource::Default,
+                )
+            } else {
+                (
+                    Val::defaulted(
+                        3.0,
+                        "Top/single storey without explicit floor-to-floor height",
+                    ),
+                    false,
+                )
+            };
+
+            let elev_val = if st_ent.arg(9).and_then(|v| v.as_f64()).is_some() {
+                Val::new(elev, h_src, h_conf)
+            } else {
+                Val::new(elev, ValueSource::Import, Confidence::Medium)
+                    .with_reason("Taken from storey placement Z")
+            };
+
+            storey_step_to_uuid.insert(st_ent.id, st_uuid);
+            storey_elev_by_uuid.insert(st_uuid, elev);
+            doc.building.storeys.push(Storey {
+                id: st_uuid,
+                name,
+                order: idx as i32,
+                elevation: elev_val,
+                floor_to_floor: f2f_val,
+                plan_transform: Transform2::default(),
+                heights_confirmed: confirmed,
+                refs: vec![EntityRefRecord::from_ifc(st_ent.id, ifc_guid)],
+            });
+        }
+    }
+
+    let default_storey_uuid = doc.building.storeys[0].id;
+    let storey_z_levels: Vec<(Uuid, f64)> = doc
+        .building
+        .storeys
+        .iter()
+        .map(|s| (s.id, s.elevation.value))
+        .collect();
+
+    let resolve_element_storey = |elem_id: u64, z_world: f64| -> Uuid {
+        if let Some(&sp_id) = contained_in.get(&elem_id) {
+            if let Some(&su) = storey_step_to_uuid.get(&sp_id) {
+                return su;
+            }
+            // Element might be contained in an IfcSpace which is aggregated under an IfcBuildingStorey
+            let mut cur = sp_id;
+            for _ in 0..6 {
+                if let Some(&p) = agg_parent.get(&cur) {
+                    if let Some(&su) = storey_step_to_uuid.get(&p) {
+                        return su;
+                    }
+                    cur = p;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut cur = elem_id;
+        for _ in 0..6 {
+            if let Some(&p) = agg_parent.get(&cur) {
+                if let Some(&su) = storey_step_to_uuid.get(&p) {
+                    return su;
+                }
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        // Fallback: closest storey at or below `z_world`
+        storey_z_levels
+            .iter()
+            .rev()
+            .find(|(_, elev)| z_world >= *elev - 0.25)
+            .map(|(id, _)| *id)
+            .unwrap_or(default_storey_uuid)
+    };
+
+    // Index `IfcRelVoidsElement` and `IfcRelFillsElement`
+    // `wall_to_openings`: building_elem_id -> Vec<opening_elem_id>
+    // `opening_to_filler`: opening_elem_id -> door_or_window_id
+    let mut wall_to_openings: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut opening_to_host: HashMap<u64, u64> = HashMap::new();
+    for rel in graph.entities_of_type("IFCRELVOIDSELEMENT") {
+        if let (Some(host_id), Some(open_id)) = (
+            rel.arg(4).and_then(|v| v.as_ref()),
+            rel.arg(5).and_then(|v| v.as_ref()),
+        ) {
+            wall_to_openings.entry(host_id).or_default().push(open_id);
+            opening_to_host.insert(open_id, host_id);
+        }
+    }
+
+    let mut opening_to_filler: HashMap<u64, u64> = HashMap::new();
+    let mut filler_to_opening: HashMap<u64, u64> = HashMap::new();
+    for rel in graph.entities_of_type("IFCRELFILLSELEMENT") {
+        if let (Some(open_id), Some(fill_id)) = (
+            rel.arg(4).and_then(|v| v.as_ref()),
+            rel.arg(5).and_then(|v| v.as_ref()),
+        ) {
+            opening_to_filler.insert(open_id, fill_id);
+            filler_to_opening.insert(fill_id, open_id);
+        }
+    }
+
+    let mut meshes: BTreeMap<Uuid, Mesh3D> = BTreeMap::new();
+    let mut architectural_step_ids: HashSet<u64> = HashSet::new();
+
+    // Mark root spatial structure & architectural relationships as understood
+    for t in [
+        "IFCPROJECT",
+        "IFCSITE",
+        "IFCBUILDING",
+        "IFCBUILDINGSTOREY",
+        "IFCRELAGGREGATES",
+        "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+        "IFCRELVOIDSELEMENT",
+        "IFCRELFILLSELEMENT",
+        "IFCRELSPACEBOUNDARY",
+        "IFCRELSPACEBOUNDARY1STLEVEL",
+        "IFCRELSPACEBOUNDARY2NDLEVEL",
+        "IFCRELDEFINESBYTYPE",
+    ] {
+        for e in graph.entities_of_type(t) {
+            architectural_step_ids.insert(e.id);
+        }
+    }
+    architectural_step_ids.extend(&prop_idx.consumed_pset_ids);
+
+    // 2. Walls (`IfcWall`, `IfcWallStandardCase`, `IfcWallElementedCase`)
+    let mut wall_step_to_uuid: HashMap<u64, Uuid> = HashMap::new();
+    let mut wall_step_to_index: HashMap<u64, usize> = HashMap::new();
+    let mut wall_raw_meshes: HashMap<Uuid, (Mesh3D, bool)> = HashMap::new();
+
+    for wall_ent in graph.entities.values().filter(|e| {
+        matches!(
+            e.entity_type.as_str(),
+            "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCWALLELEMENTEDCASE"
+        )
+    }) {
+        architectural_step_ids.insert(wall_ent.id);
+        let (wall_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, wall_ent);
+        let world_mat = element_world_mat(graph, wall_ent, &units, rebase_vec);
+        let raw_mesh = extract_product_mesh(graph, wall_ent, &world_mat, &units);
+        let bbox = raw_mesh.bbox();
+        let z_min = bbox
+            .map(|(mn, _)| mn[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let storey_uuid = resolve_element_storey(wall_ent.id, z_min);
+        let storey_elev = storey_elev_by_uuid
+            .get(&storey_uuid)
+            .copied()
+            .unwrap_or(0.0);
+
+        let extrusion_info = extract_primary_extrusion(graph, wall_ent, &world_mat, &units);
+        let axis_sampled = extract_product_axis_curves(graph, wall_ent, &world_mat, &units);
+
+        let (axis_curves, thickness_val) = derive_wall_axis_and_thickness(
+            axis_sampled.as_ref(),
+            extrusion_info.as_ref().map(|(p, _, _)| p),
+            bbox,
+            &prop_idx,
+            wall_ent.id,
+        );
+
+        let (mrfix_h_src, mrfix_h_conf) = read_mrfix_height_provenance(&prop_idx, wall_ent.id)
+            .unwrap_or((ValueSource::Import, Confidence::High));
+
+        let height_val = if let Some((_, _, ext_h)) = extrusion_info {
+            let actual_h = bbox
+                .map(|(mn, mx)| (mx[2] - mn[2]).max(ext_h.min(mx[2] - mn[2])))
+                .unwrap_or(ext_h);
+            Val::new(actual_h, mrfix_h_src, mrfix_h_conf)
+        } else if let Some(qh) = prop_idx.get_quantity(wall_ent.id, "HEIGHT") {
+            Val::new(qh, mrfix_h_src, mrfix_h_conf)
+        } else if let Some((mn, mx)) = bbox {
+            if mx[2] - mn[2] > 0.05 {
+                Val::new(mx[2] - mn[2], mrfix_h_src, mrfix_h_conf)
+            } else {
+                Val::defaulted(2.8, "Wall mesh lacks vertical height; applied default")
+            }
+        } else {
+            Val::defaulted(2.8, "Wall lacks geometry height; applied default")
+        };
+
+        let base_rel = z_min - storey_elev;
+        let base_val = Val::new(base_rel, mrfix_h_src, mrfix_h_conf);
+
+        // `IsExternal` from `Pset_WallCommon`
+        let exterior_val = if let Some(ext_bool) = prop_idx
+            .get_prop(wall_ent.id, "Pset_WallCommon", "IsExternal")
+            .and_then(|v| v.as_bool())
+        {
+            Val::new(ext_bool, ValueSource::Import, Confidence::High).with_reason(format!(
+                "Pset_WallCommon.IsExternal = .{}.",
+                if ext_bool { "T" } else { "F" }
+            ))
+        } else {
+            Val::new(false, ValueSource::Import, Confidence::Low)
+                .with_reason("Pset_WallCommon.IsExternal not present in IFC")
+        };
+
+        // `LoadBearing` from `Pset_WallCommon` / `Pset_MrFixSource` / `PredefinedType`
+        let (role_val, wall_lock) = classify_wall_role(wall_ent, &prop_idx);
+
+        let label = wall_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("W{}", doc.building.walls.len() + 1));
+
+        let has_boolean_clip = has_boolean_clipping(graph, wall_ent);
+        wall_raw_meshes.insert(wall_uuid, (raw_mesh, has_boolean_clip));
+        wall_step_to_uuid.insert(wall_ent.id, wall_uuid);
+        wall_step_to_index.insert(wall_ent.id, doc.building.walls.len());
+
+        doc.building.walls.push(Wall {
+            id: wall_uuid,
+            label,
+            storey: storey_uuid,
+            axis: axis_curves,
+            thickness: thickness_val,
+            base: base_val,
+            height: height_val,
+            exterior: exterior_val,
+            role: role_val,
+            joins: Vec::new(),
+            refs: vec![EntityRefRecord::from_ifc(wall_ent.id, ifc_guid)],
+            lock: wall_lock,
+        });
+    }
+
+    compute_wall_joins(&mut doc.building.walls, doc.tolerance_m.max(0.05));
+
+    // Update single-storey default height if all walls on that storey had clear imported heights
+    for storey in &mut doc.building.storeys {
+        if storey.floor_to_floor.source == ValueSource::Default {
+            let max_wall_h = doc
+                .building
+                .walls
+                .iter()
+                .filter(|w| w.storey == storey.id && w.height.source != ValueSource::Default)
+                .map(|w| w.base.value.max(0.0) + w.height.value)
+                .fold(0.0_f64, f64::max);
+            if max_wall_h > 1.8 {
+                storey.floor_to_floor =
+                    Val::new(max_wall_h, ValueSource::Import, Confidence::Medium)
+                        .with_reason("Inferred from imported wall heights on storey");
+                storey.heights_confirmed = true;
+            }
+        }
+    }
+
+    // 3. Openings (`IfcOpeningElement` + `IfcRelVoidsElement` + `IfcRelFillsElement` -> `IfcDoor` / `IfcWindow`)
+    let mut wall_cutouts: HashMap<Uuid, Vec<(f64, f64, f64, f64)>> = HashMap::new();
+    let mut handled_fillers: HashSet<u64> = HashSet::new();
+
+    for open_ent in graph.entities.values().filter(|e| {
+        matches!(
+            e.entity_type.as_str(),
+            "IFCOPENINGELEMENT" | "IFCOPENINGSTANDARDCASE"
+        )
+    }) {
+        architectural_step_ids.insert(open_ent.id);
+        let Some(&host_step_id) = opening_to_host.get(&open_ent.id) else {
+            continue;
+        };
+        let Some(&wall_idx) = wall_step_to_index.get(&host_step_id) else {
+            continue;
+        };
+        let host_wall = doc.building.walls[wall_idx].clone();
+
+        let open_world_mat = element_world_mat(graph, open_ent, &units, rebase_vec);
+        let open_mesh = extract_product_mesh(graph, open_ent, &open_world_mat, &units);
+        let open_bbox = open_mesh.bbox();
+
+        let filler_ent = opening_to_filler
+            .get(&open_ent.id)
+            .and_then(|&fid| graph.get(fid));
+
+        if let Some(f_ent) = filler_ent {
+            architectural_step_ids.insert(f_ent.id);
+            handled_fillers.insert(f_ent.id);
+        }
+
+        let primary_ent = filler_ent.unwrap_or(open_ent);
+        let (opening_uuid, primary_guid) = alloc_entity_uuid(&mut used_uuids, primary_ent);
+        let void_guid = if filler_ent.is_some() {
+            open_ent.global_id().map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
+        let kind = match filler_ent.map(|e| e.entity_type.as_str()) {
+            Some("IFCDOOR" | "IFCDOORSTANDARDCASE") => OpeningKind::Door,
+            Some("IFCWINDOW" | "IFCWINDOWSTANDARDCASE") => OpeningKind::Window,
+            _ => OpeningKind::Void,
+        };
+
+        let filler_mat = filler_ent
+            .map(|f| element_world_mat(graph, f, &units, rebase_vec))
+            .unwrap_or(open_world_mat);
+        let filler_mesh = filler_ent
+            .map(|f| extract_product_mesh(graph, f, &filler_mat, &units))
+            .unwrap_or_default();
+
+        // Dimensions (`OverallHeight` = arg(8), `OverallWidth` = arg(9) on IfcDoor/IfcWindow)
+        let attr_height = filler_ent
+            .and_then(|f| f.arg(8))
+            .and_then(|v| v.as_f64())
+            .map(|h| h * units.length_to_m)
+            .filter(|&h| h > 0.01);
+        let attr_width = filler_ent
+            .and_then(|f| f.arg(9))
+            .and_then(|v| v.as_f64())
+            .map(|w| w * units.length_to_m)
+            .filter(|&w| w > 0.01);
+
+        let (geom_offset, geom_width, geom_z_min, geom_height) = measure_opening_along_wall(
+            &host_wall,
+            open_bbox.or_else(|| filler_mesh.bbox()),
+            open_world_mat.translation(),
+            attr_width,
+        );
+
+        let width_m = attr_width.unwrap_or(geom_width).max(0.1);
+        let height_m = attr_height.unwrap_or(geom_height).max(0.1);
+
+        let (mrfix_h_src, mrfix_h_conf) = read_mrfix_height_provenance(&prop_idx, primary_ent.id)
+            .unwrap_or((ValueSource::Import, Confidence::High));
+
+        let storey_elev = storey_elev_by_uuid
+            .get(&host_wall.storey)
+            .copied()
+            .unwrap_or(0.0);
+        let wall_abs_base = storey_elev + host_wall.base.value;
+        let sill_m = (geom_z_min - wall_abs_base).max(0.0);
+
+        // CRITICAL (`DESIGN.md` §4): `clear_width` is populated ONLY when explicit evidence
+        // exists in `Pset_DoorCommon.ClearWidth` (or `Qto_DoorBaseQuantities.ClearWidth`),
+        // NEVER copied from nominal `OverallWidth`!
+        let clear_width = if kind == OpeningKind::Door {
+            extract_explicit_door_clear_width(&prop_idx, primary_ent.id, &units)
+        } else {
+            None
+        };
+
+        let swing = filler_ent.and_then(|f| extract_door_swing(graph, f, &prop_idx));
+
+        let label = primary_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| match kind {
+                OpeningKind::Door => format!("D{}", doc.building.openings.len() + 1),
+                OpeningKind::Window => format!("WIN{}", doc.building.openings.len() + 1),
+                OpeningKind::Void => format!("V{}", doc.building.openings.len() + 1),
+            });
+
+        let mut refs = vec![EntityRefRecord::from_ifc(primary_ent.id, primary_guid)];
+        if filler_ent.is_some() {
+            refs.push(EntityRefRecord::from_ifc(
+                open_ent.id,
+                open_ent.global_id().map(ToOwned::to_owned),
+            ));
+        }
+
+        wall_cutouts.entry(host_wall.id).or_default().push((
+            geom_offset,
+            width_m,
+            sill_m,
+            height_m,
+        ));
+
+        // Mesh for door/window leaf & frame
+        let final_filler_mesh = if !filler_mesh.is_empty() {
+            filler_mesh
+        } else if kind != OpeningKind::Void {
+            synthesize_opening_leaf_mesh(
+                &host_wall,
+                wall_abs_base,
+                geom_offset,
+                width_m,
+                sill_m,
+                height_m,
+            )
+        } else {
+            Mesh3D::default()
+        };
+        if !final_filler_mesh.is_empty() {
+            meshes.insert(opening_uuid, final_filler_mesh);
+        }
+
+        doc.building.openings.push(Opening {
+            id: opening_uuid,
+            label,
+            storey: host_wall.storey,
+            host: host_wall.id,
+            offset: geom_offset,
+            kind,
+            width: Val::imported(width_m),
+            clear_width,
+            height: Val::new(height_m, mrfix_h_src, mrfix_h_conf),
+            sill: Val::new(sill_m, mrfix_h_src, mrfix_h_conf),
+            swing,
+            void_ifc_guid: void_guid,
+            refs,
+            lock: None,
+        });
+    }
+
+    // Also handle standalone `IfcDoor` / `IfcWindow` placed without `IfcRelFillsElement`
+    // (common in simplified BIM exports) by snapping to nearest coaxial wall on the storey!
+    for dw_ent in graph.entities.values().filter(|e| {
+        matches!(
+            e.entity_type.as_str(),
+            "IFCDOOR" | "IFCDOORSTANDARDCASE" | "IFCWINDOW" | "IFCWINDOWSTANDARDCASE"
+        ) && !handled_fillers.contains(&e.id)
+    }) {
+        architectural_step_ids.insert(dw_ent.id);
+        let world_mat = element_world_mat(graph, dw_ent, &units, rebase_vec);
+        let dw_mesh = extract_product_mesh(graph, dw_ent, &world_mat, &units);
+        let dw_pos = world_mat.translation();
+        let storey_uuid = resolve_element_storey(dw_ent.id, dw_pos[2]);
+
+        if let Some(host_wall) =
+            find_nearest_wall(&doc.building.walls, storey_uuid, [dw_pos[0], dw_pos[1]])
+        {
+            let host_wall = host_wall.clone();
+            let (opening_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, dw_ent);
+            let kind = if dw_ent.entity_type.starts_with("IFCDOOR") {
+                OpeningKind::Door
+            } else {
+                OpeningKind::Window
+            };
+            let attr_h = dw_ent
+                .arg(8)
+                .and_then(|v| v.as_f64())
+                .map(|h| h * units.length_to_m)
+                .unwrap_or(if kind == OpeningKind::Door { 2.1 } else { 1.2 });
+            let attr_w = dw_ent
+                .arg(9)
+                .and_then(|v| v.as_f64())
+                .map(|w| w * units.length_to_m)
+                .unwrap_or(0.9);
+            let (offset, _, z_min, _) =
+                measure_opening_along_wall(&host_wall, dw_mesh.bbox(), dw_pos, Some(attr_w));
+            let storey_elev = storey_elev_by_uuid
+                .get(&host_wall.storey)
+                .copied()
+                .unwrap_or(0.0);
+            let wall_abs_base = storey_elev + host_wall.base.value;
+            let sill_m = (z_min - wall_abs_base).max(0.0);
+            let clear_width = if kind == OpeningKind::Door {
+                extract_explicit_door_clear_width(&prop_idx, dw_ent.id, &units)
+            } else {
+                None
+            };
+            let swing = extract_door_swing(graph, dw_ent, &prop_idx);
+
+            wall_cutouts
+                .entry(host_wall.id)
+                .or_default()
+                .push((offset, attr_w, sill_m, attr_h));
+
+            let final_mesh = if !dw_mesh.is_empty() {
+                dw_mesh
+            } else {
+                synthesize_opening_leaf_mesh(
+                    &host_wall,
+                    wall_abs_base,
+                    offset,
+                    attr_w,
+                    sill_m,
+                    attr_h,
+                )
+            };
+            meshes.insert(opening_uuid, final_mesh);
+
+            let label = dw_ent
+                .arg(2)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("O{}", doc.building.openings.len() + 1));
+
+            doc.building.openings.push(Opening {
+                id: opening_uuid,
+                label,
+                storey: host_wall.storey,
+                host: host_wall.id,
+                offset,
+                kind,
+                width: Val::imported(attr_w),
+                clear_width,
+                height: Val::imported(attr_h),
+                sill: Val::imported(sill_m),
+                swing,
+                void_ifc_guid: None,
+                refs: vec![EntityRefRecord::from_ifc(dw_ent.id, ifc_guid)],
+                lock: None,
+            });
+        }
+    }
+
+    // Finalize wall meshes (cutting hosted openings out cleanly!)
+    for wall in &doc.building.walls {
+        let cutouts = wall_cutouts.get(&wall.id).cloned().unwrap_or_default();
+        let storey_elev = storey_elev_by_uuid
+            .get(&wall.storey)
+            .copied()
+            .unwrap_or(0.0);
+        let abs_base = storey_elev + wall.base.value;
+        let (raw_mesh, has_clip) = wall_raw_meshes.remove(&wall.id).unwrap_or_default();
+
+        let wall_mesh = if !cutouts.is_empty() && !has_clip {
+            build_wall_mesh_with_openings(
+                &wall.axis,
+                wall.thickness.value,
+                abs_base,
+                wall.height.value,
+                &cutouts,
+            )
+        } else if !raw_mesh.is_empty() {
+            raw_mesh
+        } else {
+            build_wall_mesh_with_openings(
+                &wall.axis,
+                wall.thickness.value,
+                abs_base,
+                wall.height.value,
+                &cutouts,
+            )
+        };
+        if !wall_mesh.is_empty() {
+            meshes.insert(wall.id, wall_mesh);
+        }
+    }
+
+    // Collect landing slab IDs aggregated under `IfcStair` so we don't duplicate them as floor slabs if desired,
+    // or map regular `IfcSlab` (`.FLOOR.`, `.BASESLAB.`, `.LANDING.`) and `.ROOF.` slabs.
+    let mut stair_aggregated_children: HashSet<u64> = HashSet::new();
+    for st in graph.entities_of_type("IFCSTAIR") {
+        if let Some(children) = agg_children.get(&st.id) {
+            for &cid in children {
+                if let Some(cent) = graph.get(cid) {
+                    if cent.entity_type == "IFCSTAIRFLIGHT" {
+                        stair_aggregated_children.insert(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Slabs (`IfcSlab`, `IfcSlabStandardCase`, `IfcSlabElementedCase`)
+    for slab_ent in graph.entities.values().filter(|e| {
+        matches!(
+            e.entity_type.as_str(),
+            "IFCSLAB" | "IFCSLABSTANDARDCASE" | "IFCSLABELEMENTEDCASE"
+        )
+    }) {
+        architectural_step_ids.insert(slab_ent.id);
+        let predef = slab_ent.arg(8).and_then(|v| v.as_enum()).unwrap_or("FLOOR");
+        let world_mat = element_world_mat(graph, slab_ent, &units, rebase_vec);
+        let mesh = extract_product_mesh(graph, slab_ent, &world_mat, &units);
+        let bbox = mesh.bbox();
+        let z_top = bbox
+            .map(|(_, mx)| mx[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let storey_uuid = resolve_element_storey(slab_ent.id, z_top);
+        let storey_elev = storey_elev_by_uuid
+            .get(&storey_uuid)
+            .copied()
+            .unwrap_or(0.0);
+
+        let ext_info = extract_primary_extrusion(graph, slab_ent, &world_mat, &units);
+        let (outline, mut holes, thickness_m) = if let Some((prof, _, depth)) = ext_info {
+            (prof.outer_curves, prof.hole_curves, depth)
+        } else if let Some((mn, mx)) = bbox {
+            let rect = vec![
+                [mn[0], mn[1]],
+                [mx[0], mn[1]],
+                [mx[0], mx[1]],
+                [mn[0], mx[1]],
+            ];
+            (
+                polygon_to_curves(&rect),
+                Vec::new(),
+                (mx[2] - mn[2]).max(0.2),
+            )
+        } else {
+            (Vec::new(), Vec::new(), 0.2)
+        };
+
+        // Also include vertical `IfcOpeningElement` voids cutting this slab!
+        if let Some(void_ids) = wall_to_openings.get(&slab_ent.id) {
+            for &vid in void_ids {
+                architectural_step_ids.insert(vid);
+                if let Some(vent) = graph.get(vid) {
+                    let vmat = element_world_mat(graph, vent, &units, rebase_vec);
+                    if let Some((vprof, _, _)) =
+                        extract_primary_extrusion(graph, vent, &vmat, &units)
+                    {
+                        holes.push(vprof.outer_curves);
+                    }
+                }
+            }
+        }
+
+        let (slab_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, slab_ent);
+        let label = slab_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("SL{}", doc.building.slabs.len() + 1));
+
+        if !mesh.is_empty() {
+            meshes.insert(slab_uuid, mesh);
+        }
+
+        if predef == "ROOF" {
+            let z_min = bbox.map(|(mn, _)| mn[2]).unwrap_or(storey_elev + 2.8);
+            doc.building.roofs.push(Roof {
+                id: slab_uuid,
+                label,
+                storey: storey_uuid,
+                outline,
+                form: RoofForm::Flat,
+                thickness: Val::imported(thickness_m),
+                pitch: None,
+                base_offset: z_min - storey_elev,
+                refs: vec![EntityRefRecord::from_ifc(slab_ent.id, ifc_guid)],
+                lock: None,
+            });
+        } else {
+            let z_min = bbox
+                .map(|(mn, _)| mn[2])
+                .unwrap_or(storey_elev - thickness_m);
+            doc.building.slabs.push(Slab {
+                id: slab_uuid,
+                label,
+                storey: storey_uuid,
+                outline,
+                thickness: Val::imported(thickness_m),
+                holes,
+                elevation_offset: z_min - storey_elev,
+                refs: vec![EntityRefRecord::from_ifc(slab_ent.id, ifc_guid)],
+                lock: None,
+            });
+        }
+    }
+
+    // 5. Roofs (`IfcRoof`)
+    for roof_ent in graph.entities_of_type("IFCROOF") {
+        architectural_step_ids.insert(roof_ent.id);
+        let (roof_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, roof_ent);
+        let world_mat = element_world_mat(graph, roof_ent, &units, rebase_vec);
+        let mut roof_mesh = extract_product_mesh(graph, roof_ent, &world_mat, &units);
+        if let Some(children) = agg_children.get(&roof_ent.id) {
+            for &cid in children {
+                if let Some(cent) = graph.get(cid) {
+                    let cmat = element_world_mat(graph, cent, &units, rebase_vec);
+                    roof_mesh.append(&extract_product_mesh(graph, cent, &cmat, &units));
+                }
+            }
+        }
+        let bbox = roof_mesh.bbox();
+        let z_min = bbox
+            .map(|(mn, _)| mn[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let storey_uuid = resolve_element_storey(roof_ent.id, z_min);
+        let storey_elev = storey_elev_by_uuid
+            .get(&storey_uuid)
+            .copied()
+            .unwrap_or(0.0);
+
+        let form = match roof_ent
+            .arg(8)
+            .and_then(|v| v.as_enum())
+            .unwrap_or("FLAT_ROOF")
+        {
+            "FLAT_ROOF" => RoofForm::Flat,
+            "SHED_ROOF" => RoofForm::Shed,
+            "GABLE_ROOF" => RoofForm::Gable,
+            "HIP_ROOF" | "HIPPED_GABLE_ROOF" => RoofForm::Hip,
+            _ => RoofForm::Complex,
+        };
+
+        let (outline, thickness_m) = if let Some((prof, _, depth)) =
+            extract_primary_extrusion(graph, roof_ent, &world_mat, &units)
+        {
+            (prof.outer_curves, depth)
+        } else if let Some((mn, mx)) = bbox {
+            let rect = vec![
+                [mn[0], mn[1]],
+                [mx[0], mn[1]],
+                [mx[0], mx[1]],
+                [mn[0], mx[1]],
+            ];
+            (polygon_to_curves(&rect), (mx[2] - mn[2]).clamp(0.15, 0.4))
+        } else {
+            (Vec::new(), 0.25)
+        };
+
+        let pitch = prop_idx
+            .get_prop(roof_ent.id, "Pset_RoofCommon", "PitchAngle")
+            .or_else(|| prop_idx.get_any_prop(roof_ent.id, "Pitch"))
+            .and_then(|v| v.as_f64())
+            .map(Val::imported);
+
+        let label = roof_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("RF{}", doc.building.roofs.len() + 1));
+
+        if !roof_mesh.is_empty() {
+            meshes.insert(roof_uuid, roof_mesh);
+        }
+
+        doc.building.roofs.push(Roof {
+            id: roof_uuid,
+            label,
+            storey: storey_uuid,
+            outline,
+            form,
+            thickness: Val::imported(thickness_m),
+            pitch,
+            base_offset: z_min - storey_elev,
+            refs: vec![EntityRefRecord::from_ifc(roof_ent.id, ifc_guid)],
+            lock: None,
+        });
+    }
+
+    // 6. Stairs (`IfcStair` aggregating `IfcStairFlight`s, plus standalone `IfcStairFlight`s)
+    for stair_ent in graph.entities_of_type("IFCSTAIR") {
+        architectural_step_ids.insert(stair_ent.id);
+        let (stair_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, stair_ent);
+        let world_mat = element_world_mat(graph, stair_ent, &units, rebase_vec);
+        let mut stair_mesh = extract_product_mesh(graph, stair_ent, &world_mat, &units);
+
+        let mut flights = Vec::new();
+        let mut riser_h_opt: Option<f64> = None;
+        let mut tread_l_opt: Option<f64> = None;
+        let mut width_opt: Option<f64> = None;
+
+        if let Some(children) = agg_children.get(&stair_ent.id) {
+            for &cid in children {
+                let Some(cent) = graph.get(cid) else {
+                    continue;
+                };
+                if cent.entity_type == "IFCSTAIRFLIGHT" {
+                    architectural_step_ids.insert(cid);
+                    let (fl, f_mesh, rh, tl) =
+                        extract_stair_flight(graph, cent, &prop_idx, &units, rebase_vec);
+                    riser_h_opt = riser_h_opt.or(rh);
+                    tread_l_opt = tread_l_opt.or(tl);
+                    width_opt = width_opt.or(Some(fl.width));
+                    stair_mesh.append(&f_mesh);
+                    flights.push(fl);
+                }
+            }
+        }
+
+        let bbox = stair_mesh.bbox();
+        let z_min = bbox
+            .map(|(mn, _)| mn[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let z_max = bbox.map(|(_, mx)| mx[2]).unwrap_or(z_min + 3.0);
+        let storey_uuid = resolve_element_storey(stair_ent.id, z_min);
+        let to_storey = doc
+            .building
+            .storeys
+            .iter()
+            .find(|s| s.id != storey_uuid && (s.elevation.value - z_max).abs() < 0.6)
+            .map(|s| s.id);
+
+        if flights.is_empty() {
+            let w = bbox
+                .map(|(mn, mx)| (mx[0] - mn[0]).min(mx[1] - mn[1]).max(1.0))
+                .unwrap_or(1.1);
+            let total_h = (z_max - z_min).max(2.7);
+            let risers = (total_h / 0.17).round().max(1.0) as u32;
+            flights.push(Flight {
+                start: [
+                    world_mat.translation()[0],
+                    world_mat.translation()[1],
+                    z_min,
+                ],
+                end: [
+                    world_mat.translation()[0],
+                    world_mat.translation()[1] + (risers as f64) * 0.28,
+                    z_max,
+                ],
+                riser_count: risers,
+                tread_count: risers.saturating_sub(1).max(1),
+                width: w,
+                ifc_guid: None,
+            });
+            width_opt = Some(w);
+        }
+
+        let riser_val = riser_h_opt
+            .map(Val::imported)
+            .unwrap_or_else(|| Val::defaulted(0.17, "Stair riser height not explicit in IFC"));
+        let tread_val = tread_l_opt
+            .map(Val::imported)
+            .unwrap_or_else(|| Val::defaulted(0.28, "Stair tread length not explicit in IFC"));
+        let width_val = Val::imported(width_opt.unwrap_or(1.1));
+
+        let label = stair_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("ST{}", doc.building.stairs.len() + 1));
+
+        if !stair_mesh.is_empty() {
+            meshes.insert(stair_uuid, stair_mesh);
+        }
+
+        doc.building.stairs.push(Stair {
+            id: stair_uuid,
+            label,
+            storey: storey_uuid,
+            to_storey,
+            flights,
+            riser: riser_val,
+            tread: tread_val,
+            width: width_val,
+            refs: vec![EntityRefRecord::from_ifc(stair_ent.id, ifc_guid)],
+            lock: None,
+        });
+    }
+
+    // Standalone `IfcStairFlight` (not aggregated inside an `IfcStair`)
+    for fl_ent in graph
+        .entities_of_type("IFCSTAIRFLIGHT")
+        .filter(|e| !stair_aggregated_children.contains(&e.id))
+    {
+        architectural_step_ids.insert(fl_ent.id);
+        let (stair_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, fl_ent);
+        let (fl, f_mesh, rh, tl) =
+            extract_stair_flight(graph, fl_ent, &prop_idx, &units, rebase_vec);
+        let storey_uuid = resolve_element_storey(fl_ent.id, fl.start[2]);
+        let to_storey = doc
+            .building
+            .storeys
+            .iter()
+            .find(|s| s.id != storey_uuid && (s.elevation.value - fl.end[2]).abs() < 0.6)
+            .map(|s| s.id);
+        let width = fl.width;
+        let label = fl_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("ST{}", doc.building.stairs.len() + 1));
+        if !f_mesh.is_empty() {
+            meshes.insert(stair_uuid, f_mesh);
+        }
+        doc.building.stairs.push(Stair {
+            id: stair_uuid,
+            label,
+            storey: storey_uuid,
+            to_storey,
+            flights: vec![fl],
+            riser: rh
+                .map(Val::imported)
+                .unwrap_or_else(|| Val::defaulted(0.17, "Riser height not specified")),
+            tread: tl
+                .map(Val::imported)
+                .unwrap_or_else(|| Val::defaulted(0.28, "Tread length not specified")),
+            width: Val::imported(width),
+            refs: vec![EntityRefRecord::from_ifc(fl_ent.id, ifc_guid)],
+            lock: None,
+        });
+    }
+
+    // 7. Railings (`IfcRailing`)
+    for rail_ent in graph.entities_of_type("IFCRAILING") {
+        architectural_step_ids.insert(rail_ent.id);
+        let (rail_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, rail_ent);
+        let world_mat = element_world_mat(graph, rail_ent, &units, rebase_vec);
+        let mesh = extract_product_mesh(graph, rail_ent, &world_mat, &units);
+        let bbox = mesh.bbox();
+        let t = world_mat.translation();
+        let z_min = bbox.map(|(mn, _)| mn[2]).unwrap_or(t[2]);
+        let storey_uuid = resolve_element_storey(rail_ent.id, z_min);
+        let height_m = prop_idx
+            .get_prop(rail_ent.id, "Pset_RailingCommon", "Height")
+            .and_then(|v| v.as_f64())
+            .map(|h| h * units.length_to_m)
+            .or_else(|| bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(0.9)))
+            .unwrap_or(1.05);
+        let path = if let Some((mn, mx)) = bbox {
+            vec![[mn[0], mn[1], z_min], [mx[0], mx[1], z_min]]
+        } else {
+            vec![t, [t[0] + 1.0, t[1], t[2]]]
+        };
+        let label = rail_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("RL{}", doc.building.railings.len() + 1));
+        if !mesh.is_empty() {
+            meshes.insert(rail_uuid, mesh);
+        }
+        doc.building.railings.push(Railing {
+            id: rail_uuid,
+            label,
+            storey: storey_uuid,
+            path,
+            height: Val::imported(height_m),
+            refs: vec![EntityRefRecord::from_ifc(rail_ent.id, ifc_guid)],
+            lock: None,
+        });
+    }
+
+    // 8. Spaces (`IfcSpace` + `IfcRelSpaceBoundary`)
+    let mut space_bound_walls: HashMap<u64, Vec<u64>> = HashMap::new();
+    for rel_type in [
+        "IFCRELSPACEBOUNDARY",
+        "IFCRELSPACEBOUNDARY1STLEVEL",
+        "IFCRELSPACEBOUNDARY2NDLEVEL",
+    ] {
+        for rel in graph.entities_of_type(rel_type) {
+            if let (Some(space_id), Some(elem_id)) = (
+                rel.arg(4).and_then(|v| v.as_ref()),
+                rel.arg(5).and_then(|v| v.as_ref()),
+            ) {
+                space_bound_walls.entry(space_id).or_default().push(elem_id);
+            }
+        }
+    }
+
+    for sp_ent in graph.entities_of_type("IFCSPACE") {
+        architectural_step_ids.insert(sp_ent.id);
+        let (space_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, sp_ent);
+        let world_mat = element_world_mat(graph, sp_ent, &units, rebase_vec);
+        let sp_mesh = extract_product_mesh(graph, sp_ent, &world_mat, &units);
+        let bbox = sp_mesh.bbox();
+        let z_min = bbox
+            .map(|(mn, _)| mn[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let storey_uuid = resolve_element_storey(sp_ent.id, z_min);
+
+        let ext_info = extract_primary_extrusion(graph, sp_ent, &world_mat, &units);
+        let (polygon, ceiling_val) = if let Some((prof, _, depth)) = ext_info {
+            let (h_src, h_conf) = read_mrfix_height_provenance(&prop_idx, sp_ent.id)
+                .unwrap_or((ValueSource::Import, Confidence::High));
+            (clean_ring_2d(&prof.outer), Val::new(depth, h_src, h_conf))
+        } else if let Some((mn, mx)) = bbox {
+            let poly = vec![
+                [mn[0], mn[1]],
+                [mx[0], mn[1]],
+                [mx[0], mx[1]],
+                [mn[0], mx[1]],
+            ];
+            let (h_src, h_conf) = read_mrfix_height_provenance(&prop_idx, sp_ent.id)
+                .unwrap_or((ValueSource::Import, Confidence::Medium));
+            (poly, Val::new((mx[2] - mn[2]).max(2.5), h_src, h_conf))
+        } else {
+            (
+                Vec::new(),
+                Val::defaulted(2.7, "Space lacks 3D volume height"),
+            )
+        };
+
+        let area_m2 = signed_area_2d(&polygon).abs();
+        let stated_area = prop_idx
+            .get_quantity(sp_ent.id, "NETFLOORAREA")
+            .or_else(|| prop_idx.get_quantity(sp_ent.id, "GROSSFLOORAREA"))
+            .or_else(|| {
+                prop_idx
+                    .get_prop(sp_ent.id, "Pset_SpaceCommon", "NetPlannedArea")
+                    .and_then(|v| v.as_f64())
+                    .map(|a| a * units.area_to_m2)
+            })
+            .map(Val::imported);
+
+        let code_label = sp_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("R{}", doc.building.spaces.len() + 1));
+        let room_name = sp_ent
+            .arg(7)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| code_label.clone());
+
+        let category = prop_idx
+            .get_prop(sp_ent.id, "Pset_SpaceCommon", "Category")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| infer_room_use(&room_name));
+
+        // Resolve `IfcRelSpaceBoundary` wall links + left/right side
+        let centroid = polygon_centroid(&polygon);
+        let mut seen_walls = HashSet::new();
+        let mut boundary = Vec::new();
+        if let Some(elem_ids) = space_bound_walls.get(&sp_ent.id) {
+            for &eid in elem_ids {
+                if let Some(&w_uuid) = wall_step_to_uuid.get(&eid) {
+                    if !seen_walls.insert(w_uuid) {
+                        continue;
+                    }
+                    if let Some(w) = doc.building.walls.iter().find(|w| w.id == w_uuid) {
+                        let side = determine_wall_side(&w.axis, centroid);
+                        boundary.push(SpaceWallBoundary { wall: w_uuid, side });
+                    }
+                }
+            }
+        }
+
+        // If protected room ("ממ״ד" / "ממד" / "MAMAD"), mark bounding walls whose role is unknown as ProtectedRoom!
+        if is_protected_room_name(&room_name) {
+            for b in &boundary {
+                if let Some(w) = doc.building.walls.iter_mut().find(|w| w.id == b.wall) {
+                    if w.role.value == WallRole::Unknown {
+                        w.role = Val::new(
+                            WallRole::ProtectedRoom,
+                            ValueSource::Import,
+                            Confidence::High,
+                        )
+                        .with_reason(format!("Bounds protected room '{room_name}'"));
+                        w.lock = Some(Lock {
+                            why: LockReason::ProtectedRoom,
+                            source: ValueSource::Import,
+                            unlocked: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        doc.building.spaces.push(Space {
+            id: space_uuid,
+            label: code_label,
+            storey: storey_uuid,
+            name: room_name,
+            boundary,
+            polygon,
+            area_m2,
+            space_use: Val::imported(category),
+            ceiling: ceiling_val,
+            stated_area,
+            refs: vec![EntityRefRecord::from_ifc(sp_ent.id, ifc_guid)],
+            lock: None,
+        });
+    }
+
+    // 9. `IfcBuildingElementProxy` -> `CanonicalDocument.shapes` (`FreeShape`) so exported generic shapes
+    // (common in 3D surface-modeller IFC exports) are visible in 3D and round-trip cleanly!
+    for proxy_ent in graph.entities_of_type("IFCBUILDINGELEMENTPROXY") {
+        architectural_step_ids.insert(proxy_ent.id);
+        let (shape_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, proxy_ent);
+        let world_mat = element_world_mat(graph, proxy_ent, &units, rebase_vec);
+        let mesh = extract_product_mesh(graph, proxy_ent, &world_mat, &units);
+        let z_min = mesh
+            .bbox()
+            .map(|(mn, _)| mn[2])
+            .unwrap_or_else(|| world_mat.translation()[2]);
+        let storey_uuid = resolve_element_storey(proxy_ent.id, z_min);
+        let label = proxy_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Proxy_{}", proxy_ent.id));
+        let faces = mesh_to_faceset(&mesh);
+        if !mesh.is_empty() {
+            meshes.insert(shape_uuid, mesh);
+        }
+        doc.shapes.push(FreeShape {
+            id: shape_uuid,
+            label,
+            storey: Some(storey_uuid),
+            ifc_class: "IFCBUILDINGELEMENTPROXY".to_string(),
+            faces,
+            refs: vec![EntityRefRecord::from_ifc(proxy_ent.id, ifc_guid)],
+            lock: Some(Lock {
+                why: LockReason::Foreign,
+                source: ValueSource::Import,
+                unlocked: None,
+            }),
+        });
+    }
+
+    // 10. Pass-Through Preservation (`PassThroughStore`) & `FileReport` Accounting
+    // Identify all non-architectural root entities (MEP, structural reinforcement, custom property sets,
+    // owner history, columns/beams/furnishing, etc.) and compute their transitive dependency closure
+    // across non-architectural STEP nodes!
+    let mut passthrough_roots: BTreeSet<u64> = BTreeSet::new();
+    for ent in graph.entities.values() {
+        if architectural_step_ids.contains(&ent.id) {
+            continue;
+        }
+        let is_non_arch_root = is_ifc_root_entity(&ent.entity_type)
+            || matches!(
+                ent.entity_type.as_str(),
+                "IFCOWNERHISTORY"
+                    | "IFCPERSONANDORGANIZATION"
+                    | "IFCPERSON"
+                    | "IFCORGANIZATION"
+                    | "IFCAPPLICATION"
+                    | "IFCPRESENTATIONLAYERASSIGNMENT"
+            );
+        if is_non_arch_root {
+            passthrough_roots.insert(ent.id);
+        }
+    }
+
+    // Compute transitive closure of all support nodes referenced by `passthrough_roots`
+    // (excluding `architectural_step_ids` which are regenerated from `Building` on write).
+    let mut passthrough_all: BTreeSet<u64> = BTreeSet::new();
+    let mut stack: Vec<u64> = passthrough_roots.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if architectural_step_ids.contains(&id) || !passthrough_all.insert(id) {
+            continue;
+        }
+        if let Some(ent) = graph.get(id) {
+            let mut refs = Vec::new();
+            for arg in &ent.args {
+                arg.collect_refs(&mut refs);
+            }
+            for r in refs {
+                if !architectural_step_ids.contains(&r) && !passthrough_all.contains(&r) {
+                    stack.push(r);
+                }
+            }
+        }
+    }
+
+    let mut passthrough_entities = Vec::with_capacity(passthrough_all.len());
+    for id in &passthrough_all {
+        if let Some(ent) = graph.get(*id) {
+            passthrough_entities.push(PassThroughEntity {
+                step_id: ent.id,
+                entity_type: ent.entity_type.clone(),
+                global_id: ent.global_id().map(ToOwned::to_owned),
+                args: ent.args.clone(),
+                raw_step: ent.raw_step.clone(),
+            });
+        }
+    }
+
+    for &root_id in &passthrough_roots {
+        if let Some(ent) = graph.get(root_id) {
+            report.items.push(ReportItem {
+                status: ReportStatus::KeptOpaque,
+                handle: format!("#{}", ent.id),
+                entity_type: ent.entity_type.clone(),
+                sheet: None,
+                message_he: "יישות IFC לא־אדריכלית נשמרה בשלמותה להעברה (pass-through)".to_string(),
+                message_en: "Non-architectural IFC entity preserved intact for pass-through"
+                    .to_string(),
+            });
+        }
+    }
+
+    report.counts.kept_opaque = passthrough_all.len();
+    report.counts.understood = graph.entities.len().saturating_sub(passthrough_all.len());
+    report.counts.approximated = usize::from(schema.is_ifc4x3());
+    report.counts.lost = 0;
+
+    let pt_store = PassThroughStore {
+        original_schema: raw_schema,
+        file_name: graph.header.file_name.clone(),
+        author: graph.header.author.clone(),
+        organization: graph.header.organization.clone(),
+        originating_system: graph.header.originating_system.clone(),
+        extra_header: graph.header.extra_entries.clone(),
+        entities: passthrough_entities,
+    };
+    doc.set_passthrough(&pt_store);
+
+    MappedIfc {
+        document: doc,
+        report,
+        meshes,
+    }
+}
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+
+fn element_world_mat(
+    graph: &StepGraph,
+    product: &StepEntity,
+    units: &UnitContext,
+    rebase: [f64; 3],
+) -> Mat4 {
+    let placement_id = product.arg(5).and_then(|v| v.as_ref());
+    let mut mat = resolve_local_placement(graph, placement_id, units);
+    if rebase != [0.0, 0.0, 0.0] {
+        mat.m[0][3] -= rebase[0];
+        mat.m[1][3] -= rebase[1];
+        mat.m[2][3] -= rebase[2];
+    }
+    mat
+}
+
+fn read_mrfix_height_provenance(
+    prop_idx: &PropertyIndex,
+    elem_id: u64,
+) -> Option<(ValueSource, Confidence)> {
+    let src = prop_idx
+        .get_prop(elem_id, "Pset_MrFixSource", "HeightSource")
+        .and_then(|v| v.as_str())
+        .map(ValueSource::from_label)?;
+    let conf = prop_idx
+        .get_prop(elem_id, "Pset_MrFixSource", "Confidence")
+        .and_then(|v| v.as_str())
+        .map(Confidence::from_label)
+        .unwrap_or(Confidence::High);
+    Some((src, conf))
+}
+
+fn make_bilingual_storey_name(raw_name: &str, long_name: &str, idx: usize) -> BilingualText {
+    let primary = if !long_name.is_empty() {
+        long_name
+    } else if !raw_name.is_empty() {
+        raw_name
+    } else {
+        ""
+    };
+    let has_hebrew = |s: &str| s.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c));
+    if has_hebrew(primary) {
+        let en = if !raw_name.is_empty() && !has_hebrew(raw_name) {
+            raw_name.to_string()
+        } else {
+            format!("Level {idx}")
+        };
+        BilingualText {
+            he: primary.to_string(),
+            en,
+        }
+    } else if !primary.is_empty() {
+        let he = if has_hebrew(raw_name) {
+            raw_name.to_string()
+        } else if idx == 0 {
+            format!("קומת קרקע ({primary})")
+        } else {
+            format!("קומה {idx} ({primary})")
+        };
+        BilingualText {
+            he,
+            en: primary.to_string(),
+        }
+    } else {
+        BilingualText {
+            he: format!("קומה {idx}"),
+            en: format!("Storey {idx}"),
+        }
+    }
+}
+
+fn classify_wall_role(
+    wall_ent: &StepEntity,
+    prop_idx: &PropertyIndex,
+) -> (Val<WallRole>, Option<Lock>) {
+    // 1. Check `Pset_MrFixSource.WallRole` first (preserves exact MrFix role on round-trip)
+    if let Some(role_str) = prop_idx
+        .get_prop(wall_ent.id, "Pset_MrFixSource", "WallRole")
+        .and_then(|v| v.as_str())
+    {
+        let role = WallRole::from_label(role_str);
+        let conf = prop_idx
+            .get_prop(wall_ent.id, "Pset_MrFixSource", "WallRoleConfidence")
+            .and_then(|v| v.as_str())
+            .map(Confidence::from_label)
+            .unwrap_or(Confidence::High);
+        let lock = lock_for_wall_role(role, ValueSource::Import);
+        return (
+            Val::new(role, ValueSource::Import, conf)
+                .with_reason(format!("Pset_MrFixSource.WallRole = '{role_str}'")),
+            lock,
+        );
+    }
+
+    // 2. High-confidence BIM evidence: `Pset_WallCommon.LoadBearing`
+    if let Some(lb) = prop_idx
+        .get_prop(wall_ent.id, "Pset_WallCommon", "LoadBearing")
+        .and_then(|v| v.as_bool())
+    {
+        if lb {
+            return (
+                Val::new(WallRole::LoadBearing, ValueSource::Import, Confidence::High)
+                    .with_reason("Pset_WallCommon.LoadBearing = .T."),
+                Some(Lock {
+                    why: LockReason::LoadBearing,
+                    source: ValueSource::Import,
+                    unlocked: None,
+                }),
+            );
+        } else {
+            return (
+                Val::new(WallRole::Partition, ValueSource::Import, Confidence::High)
+                    .with_reason("Pset_WallCommon.LoadBearing = .F."),
+                None,
+            );
+        }
+    }
+
+    // 3. IFC4 `IfcWall.PredefinedType`
+    if let Some(predef) = wall_ent.arg(8).and_then(|v| v.as_enum()) {
+        match predef {
+            "SHEAR" => {
+                return (
+                    Val::new(WallRole::LoadBearing, ValueSource::Import, Confidence::High)
+                        .with_reason("IfcWall.PredefinedType = .SHEAR."),
+                    Some(Lock {
+                        why: LockReason::LoadBearing,
+                        source: ValueSource::Import,
+                        unlocked: None,
+                    }),
+                );
+            }
+            "PARTITIONING" | "MOVABLE" => {
+                return (
+                    Val::new(WallRole::Partition, ValueSource::Import, Confidence::Medium)
+                        .with_reason(format!("IfcWall.PredefinedType = .{predef}.")),
+                    None,
+                );
+            }
+            "PLUMBINGWALL" => {
+                return (
+                    Val::new(
+                        WallRole::ShaftOrCore,
+                        ValueSource::Import,
+                        Confidence::Medium,
+                    )
+                    .with_reason("IfcWall.PredefinedType = .PLUMBINGWALL."),
+                    Some(Lock {
+                        why: LockReason::Shaft,
+                        source: ValueSource::Import,
+                        unlocked: None,
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (
+        Val::new(WallRole::Unknown, ValueSource::Import, Confidence::Low)
+            .with_reason("No LoadBearing property in Pset_WallCommon"),
+        None,
+    )
+}
+
+fn lock_for_wall_role(role: WallRole, source: ValueSource) -> Option<Lock> {
+    match role {
+        WallRole::LoadBearing => Some(Lock {
+            why: LockReason::LoadBearing,
+            source,
+            unlocked: None,
+        }),
+        WallRole::ProtectedRoom => Some(Lock {
+            why: LockReason::ProtectedRoom,
+            source,
+            unlocked: None,
+        }),
+        WallRole::ShaftOrCore => Some(Lock {
+            why: LockReason::Shaft,
+            source,
+            unlocked: None,
+        }),
+        WallRole::Partition | WallRole::Unknown => None,
+    }
+}
+
+fn derive_wall_axis_and_thickness(
+    axis_opt: Option<&crate::geometry::SampledCurve2D>,
+    profile_opt: Option<&crate::geometry::Profile2D>,
+    bbox: Option<([f64; 3], [f64; 3])>,
+    prop_idx: &PropertyIndex,
+    wall_id: u64,
+) -> (Vec<Curve2>, Val<f64>) {
+    let qto_width = prop_idx.get_quantity(wall_id, "WIDTH");
+
+    // Estimate thickness from 2D footprint profile if available
+    let prof_axis_and_thick = profile_opt.and_then(|prof| {
+        if prof.outer.len() < 3 {
+            return None;
+        }
+        // Principal edge of footprint polygon (longest edge = wall direction; perpendicular span = thickness)
+        let mut best_dir = [1.0, 0.0];
+        let mut best_len = 0.0;
+        for i in 0..prof.outer.len() {
+            let a = prof.outer[i];
+            let b = prof.outer[(i + 1) % prof.outer.len()];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let l = dx.hypot(dy);
+            if l > best_len {
+                best_len = l;
+                best_dir = [dx / l, dy / l];
+            }
+        }
+        if best_len < 1e-5 {
+            return None;
+        }
+        let perp = [-best_dir[1], best_dir[0]];
+        let origin = prof.outer[0];
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &p in &prof.outer {
+            let rel = [p[0] - origin[0], p[1] - origin[1]];
+            let u = rel[0] * best_dir[0] + rel[1] * best_dir[1];
+            let v = rel[0] * perp[0] + rel[1] * perp[1];
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let mid_v = 0.5 * (min_v + max_v);
+        let start = [
+            origin[0] + best_dir[0] * min_u + perp[0] * mid_v,
+            origin[1] + best_dir[1] * min_u + perp[1] * mid_v,
+        ];
+        let end = [
+            origin[0] + best_dir[0] * max_u + perp[0] * mid_v,
+            origin[1] + best_dir[1] * max_u + perp[1] * mid_v,
+        ];
+        let thick = (max_v - min_v).max(0.05);
+        Some((vec![Curve2::Line { start, end }], thick))
+    });
+
+    if let Some(ax) = axis_opt {
+        if !ax.curves.is_empty() {
+            let t = qto_width
+                .or_else(|| prof_axis_and_thick.as_ref().map(|(_, th)| *th))
+                .unwrap_or(0.20);
+            return (ax.curves.clone(), Val::imported(t));
+        }
+    }
+
+    if let Some((curves, thick)) = prof_axis_and_thick {
+        return (curves, Val::imported(qto_width.unwrap_or(thick)));
+    }
+
+    if let Some((mn, mx)) = bbox {
+        let dx = mx[0] - mn[0];
+        let dy = mx[1] - mn[1];
+        if dx >= dy {
+            let mid_y = 0.5 * (mn[1] + mx[1]);
+            return (
+                vec![Curve2::Line {
+                    start: [mn[0], mid_y],
+                    end: [mx[0], mid_y],
+                }],
+                Val::imported(qto_width.unwrap_or_else(|| dy.max(0.10))),
+            );
+        } else {
+            let mid_x = 0.5 * (mn[0] + mx[0]);
+            return (
+                vec![Curve2::Line {
+                    start: [mid_x, mn[1]],
+                    end: [mid_x, mx[1]],
+                }],
+                Val::imported(qto_width.unwrap_or_else(|| dx.max(0.10))),
+            );
+        }
+    }
+
+    (
+        vec![Curve2::Line {
+            start: [0.0, 0.0],
+            end: [1.0, 0.0],
+        }],
+        Val::defaulted(0.20, "Wall lacks footprint geometry"),
+    )
+}
+
+fn has_boolean_clipping(graph: &StepGraph, product: &StepEntity) -> bool {
+    let Some(rep_shape_id) = product.arg(6).and_then(|v| v.as_ref()) else {
+        return false;
+    };
+    let Some(rep_shape) = graph.get(rep_shape_id) else {
+        return false;
+    };
+    let Some(rep_ids) = rep_shape.arg(2).and_then(|v| v.as_ref_list()) else {
+        return false;
+    };
+    for rid in rep_ids {
+        if let Some(rep) = graph.get(rid) {
+            if let Some(items) = rep.arg(3).and_then(|v| v.as_ref_list()) {
+                for iid in items {
+                    if let Some(item) = graph.get(iid) {
+                        if matches!(
+                            item.entity_type.as_str(),
+                            "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT"
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn compute_wall_joins(walls: &mut [Wall], tol: f64) {
+    let endpoints: Vec<(Uuid, Uuid, [f64; 2], [f64; 2])> = walls
+        .iter()
+        .filter_map(|w| {
+            let s = w.axis.first()?.start_point();
+            let e = w.axis.last()?.end_point();
+            Some((w.id, w.storey, s, e))
+        })
+        .collect();
+
+    for (i, wall_i) in walls.iter_mut().enumerate() {
+        let Some(&(id_i, storey_i, s_i, e_i)) = endpoints.get(i) else {
+            continue;
+        };
+        let half_ti = 0.5 * wall_i.thickness.value + tol;
+        let mut joins = Vec::new();
+
+        for &(id_j, storey_j, s_j, e_j) in &endpoints {
+            if id_i == id_j || storey_i != storey_j {
+                continue;
+            }
+            for (end_tag, pt) in [(JoinEnd::Start, s_i), (JoinEnd::End, e_i)] {
+                let d_start = (pt[0] - s_j[0]).hypot(pt[1] - s_j[1]);
+                let d_end = (pt[0] - e_j[0]).hypot(pt[1] - e_j[1]);
+                if d_start <= half_ti || d_end <= half_ti {
+                    joins.push(WallJoin {
+                        at: end_tag,
+                        wall: id_j,
+                        kind: JoinKind::L,
+                    });
+                } else if point_to_segment_dist(pt, s_j, e_j) <= half_ti {
+                    joins.push(WallJoin {
+                        at: end_tag,
+                        wall: id_j,
+                        kind: JoinKind::T,
+                    });
+                }
+            }
+        }
+        wall_i.joins = joins;
+    }
+}
+
+fn point_to_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / len2).clamp(0.0, 1.0);
+    let proj = [a[0] + t * vx, a[1] + t * vy];
+    (p[0] - proj[0]).hypot(p[1] - proj[1])
+}
+
+fn extract_explicit_door_clear_width(
+    prop_idx: &PropertyIndex,
+    door_id: u64,
+    units: &UnitContext,
+) -> Option<Val<f64>> {
+    if let Some(cw_val) = prop_idx.get_prop(door_id, "Pset_DoorCommon", "ClearWidth") {
+        if let Some(raw) = cw_val.as_f64() {
+            let m = raw * units.length_to_m;
+            if m > 0.01 {
+                return Some(
+                    Val::new(m, ValueSource::Import, Confidence::High)
+                        .with_reason("Pset_DoorCommon.ClearWidth"),
+                );
+            }
+        }
+    }
+    if let Some(q_cw) = prop_idx.get_quantity(door_id, "CLEARWIDTH") {
+        if q_cw > 0.01 {
+            return Some(
+                Val::new(q_cw, ValueSource::Import, Confidence::High)
+                    .with_reason("IfcElementQuantity.ClearWidth"),
+            );
+        }
+    }
+    None
+}
+
+fn extract_door_swing(
+    graph: &StepGraph,
+    door_ent: &StepEntity,
+    prop_idx: &PropertyIndex,
+) -> Option<Swing> {
+    // IFC4/4.3 `IfcDoor.OperationType` is `arg(11)`
+    let mut op_str = door_ent
+        .arg(11)
+        .and_then(|v| v.as_enum())
+        .map(ToOwned::to_owned);
+
+    // Check `IfcRelDefinesByType` -> `IfcDoorStyle` (`arg(6)`) or `IfcDoorType` (`arg(10)`)
+    if op_str.is_none() || op_str.as_deref() == Some("NOTDEFINED") {
+        for rel in graph.entities_of_type("IFCRELDEFINESBYTYPE") {
+            let Some(related) = rel.arg(4).and_then(|v| v.as_ref_list()) else {
+                continue;
+            };
+            if !related.contains(&door_ent.id) {
+                continue;
+            }
+            if let Some(tid) = rel.arg(5).and_then(|v| v.as_ref()) {
+                if let Some(tent) = graph.get(tid) {
+                    let type_op = match tent.entity_type.as_str() {
+                        "IFCDOORSTYLE" => tent.arg(6).and_then(|v| v.as_enum()),
+                        "IFCDOORTYPE" => tent.arg(10).and_then(|v| v.as_enum()),
+                        _ => None,
+                    };
+                    if let Some(s) = type_op {
+                        op_str = Some(s.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if op_str.is_none() {
+        op_str = prop_idx
+            .get_any_prop(door_ent.id, "OperationType")
+            .and_then(|v| v.as_str().or_else(|| v.as_enum()))
+            .map(|s| s.to_ascii_uppercase());
+    }
+
+    match op_str.as_deref()? {
+        "SINGLE_SWING_LEFT" => Some(Swing::SingleLeft),
+        "SINGLE_SWING_RIGHT" => Some(Swing::SingleRight),
+        "DOUBLE_DOOR_SINGLE_SWING"
+        | "DOUBLE_DOOR_DOUBLE_SWING"
+        | "DOUBLE_SWING_LEFT"
+        | "DOUBLE_SWING_RIGHT" => Some(Swing::DoubleDoor),
+        "SLIDING_TO_LEFT" => Some(Swing::SlidingLeft),
+        "SLIDING_TO_RIGHT" | "DOUBLE_DOOR_SLIDING" => Some(Swing::SlidingRight),
+        "FOLDING_TO_LEFT" | "FOLDING_TO_RIGHT" | "DOUBLE_DOOR_FOLDING" => Some(Swing::Folding),
+        "REVOLVING" => Some(Swing::Revolving),
+        "FIXED_PANEL" => Some(Swing::Fixed),
+        _ => None,
+    }
+}
+
+fn measure_opening_along_wall(
+    wall: &Wall,
+    bbox: Option<([f64; 3], [f64; 3])>,
+    fallback_origin: [f64; 3],
+    attr_width: Option<f64>,
+) -> (f64, f64, f64, f64) {
+    let first_seg = wall.axis.first();
+    let (ws, we) = match first_seg {
+        Some(c) => (c.start_point(), c.end_point()),
+        None => ([0.0, 0.0], [1.0, 0.0]),
+    };
+    let dx = we[0] - ws[0];
+    let dy = we[1] - ws[1];
+    let wlen = dx.hypot(dy).max(1e-6);
+    let ux = dx / wlen;
+    let uy = dy / wlen;
+
+    if let Some((mn, mx)) = bbox {
+        let corners = [
+            [mn[0], mn[1]],
+            [mx[0], mn[1]],
+            [mx[0], mx[1]],
+            [mn[0], mx[1]],
+        ];
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        for c in &corners {
+            let s = (c[0] - ws[0]) * ux + (c[1] - ws[1]) * uy;
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+        }
+        let geom_w = (s_max - s_min).max(0.05);
+        let w = attr_width.unwrap_or(geom_w);
+        let offset = s_min.max(0.0);
+        let z_min = mn[2];
+        let h = (mx[2] - mn[2]).max(0.1);
+        (offset, w, z_min, h)
+    } else {
+        let s_proj =
+            ((fallback_origin[0] - ws[0]) * ux + (fallback_origin[1] - ws[1]) * uy).max(0.0);
+        let w = attr_width.unwrap_or(0.9);
+        (s_proj, w, fallback_origin[2], 2.1)
+    }
+}
+
+fn find_nearest_wall(walls: &[Wall], storey: Uuid, pt: [f64; 2]) -> Option<&Wall> {
+    walls
+        .iter()
+        .filter(|w| w.storey == storey)
+        .filter_map(|w| {
+            let s = w.axis.first()?.start_point();
+            let e = w.axis.last()?.end_point();
+            let d = point_to_segment_dist(pt, s, e);
+            if d <= w.thickness.value + 0.35 {
+                Some((w, d))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(w, _)| w)
+}
+
+fn synthesize_opening_leaf_mesh(
+    wall: &Wall,
+    wall_abs_base: f64,
+    offset: f64,
+    width: f64,
+    sill: f64,
+    height: f64,
+) -> Mesh3D {
+    let Some(first) = wall.axis.first() else {
+        return Mesh3D::default();
+    };
+    let s = first.start_point();
+    let e = first.end_point();
+    let dx = e[0] - s[0];
+    let dy = e[1] - s[1];
+    let len = dx.hypot(dy).max(1e-6);
+    let ux = dx / len;
+    let uy = dy / len;
+    let p_start = [s[0] + ux * offset, s[1] + uy * offset];
+    let p_end = [s[0] + ux * (offset + width), s[1] + uy * (offset + width)];
+    let leaf_thick = (wall.thickness.value * 0.25).clamp(0.03, 0.06);
+    build_wall_mesh_with_openings(
+        &[Curve2::Line {
+            start: p_start,
+            end: p_end,
+        }],
+        leaf_thick,
+        wall_abs_base + sill,
+        height,
+        &[],
+    )
+}
+
+fn extract_stair_flight(
+    graph: &StepGraph,
+    fl_ent: &StepEntity,
+    prop_idx: &PropertyIndex,
+    units: &UnitContext,
+    rebase_vec: [f64; 3],
+) -> (Flight, Mesh3D, Option<f64>, Option<f64>) {
+    let world_mat = element_world_mat(graph, fl_ent, units, rebase_vec);
+    let mesh = extract_product_mesh(graph, fl_ent, &world_mat, units);
+    let bbox = mesh.bbox();
+
+    let risers = fl_ent
+        .arg(8)
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            prop_idx
+                .get_prop(fl_ent.id, "Pset_StairFlightCommon", "NumberOfRiser")
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or(16)
+        .max(1) as u32;
+    let treads = fl_ent
+        .arg(9)
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            prop_idx
+                .get_prop(fl_ent.id, "Pset_StairFlightCommon", "NumberOfTreads")
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or((risers.saturating_sub(1).max(1)) as i64)
+        .max(1) as u32;
+    let riser_h = fl_ent
+        .arg(10)
+        .and_then(|v| v.as_f64())
+        .map(|v| v * units.length_to_m)
+        .or_else(|| {
+            prop_idx
+                .get_prop(fl_ent.id, "Pset_StairFlightCommon", "RiserHeight")
+                .and_then(|v| v.as_f64())
+                .map(|v| v * units.length_to_m)
+        });
+    let tread_l = fl_ent
+        .arg(11)
+        .and_then(|v| v.as_f64())
+        .map(|v| v * units.length_to_m)
+        .or_else(|| {
+            prop_idx
+                .get_prop(fl_ent.id, "Pset_StairFlightCommon", "TreadLength")
+                .and_then(|v| v.as_f64())
+                .map(|v| v * units.length_to_m)
+        });
+
+    let (start, end, width) = if let Some((mn, mx)) = bbox {
+        let dx = mx[0] - mn[0];
+        let dy = mx[1] - mn[1];
+        if dx >= dy {
+            (
+                [mn[0], 0.5 * (mn[1] + mx[1]), mn[2]],
+                [mx[0], 0.5 * (mn[1] + mx[1]), mx[2]],
+                dy.max(0.9),
+            )
+        } else {
+            (
+                [0.5 * (mn[0] + mx[0]), mn[1], mn[2]],
+                [0.5 * (mn[0] + mx[0]), mx[1], mx[2]],
+                dx.max(0.9),
+            )
+        }
+    } else {
+        let t = world_mat.translation();
+        let rh = riser_h.unwrap_or(0.17);
+        let tl = tread_l.unwrap_or(0.28);
+        let run = (treads as f64) * tl;
+        let rise = (risers as f64) * rh;
+        let dir = world_mat.x_axis();
+        (
+            t,
+            [t[0] + dir[0] * run, t[1] + dir[1] * run, t[2] + rise],
+            1.1,
+        )
+    };
+
+    let final_mesh = if !mesh.is_empty() {
+        mesh
+    } else {
+        let dir_xy = sub3([end[0], end[1], 0.0], [start[0], start[1], 0.0]);
+        build_wall_mesh_with_openings(
+            &[Curve2::Line {
+                start: [start[0], start[1]],
+                end: [start[0] + dir_xy[0].max(0.01), start[1] + dir_xy[1]],
+            }],
+            width,
+            start[2],
+            (end[2] - start[2]).max(0.3),
+            &[],
+        )
+    };
+
+    (
+        Flight {
+            start,
+            end,
+            riser_count: risers,
+            tread_count: treads,
+            width,
+            ifc_guid: fl_ent.global_id().map(ToOwned::to_owned),
+        },
+        final_mesh,
+        riser_h,
+        tread_l,
+    )
+}
+
+fn polygon_centroid(poly: &[[f64; 2]]) -> [f64; 2] {
+    if poly.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    for p in poly {
+        sx += p[0];
+        sy += p[1];
+    }
+    let n = poly.len() as f64;
+    [sx / n, sy / n]
+}
+
+fn determine_wall_side(axis: &[Curve2], room_pt: [f64; 2]) -> SpaceBoundarySide {
+    let Some(first) = axis.first() else {
+        return SpaceBoundarySide::Left;
+    };
+    let s = first.start_point();
+    let e = first.end_point();
+    let cross = (e[0] - s[0]) * (room_pt[1] - s[1]) - (e[1] - s[1]) * (room_pt[0] - s[0]);
+    if cross >= 0.0 {
+        SpaceBoundarySide::Left
+    } else {
+        SpaceBoundarySide::Right
+    }
+}
+
+fn is_protected_room_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.contains("ממ\"ד")
+        || name.contains("ממ״ד")
+        || name.contains("ממד")
+        || name.contains("מרחב מוגן")
+        || lower.contains("mamad")
+        || lower.contains("protected")
+}
+
+fn infer_room_use(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if is_protected_room_name(name) {
+        "protected_room".to_string()
+    } else if name.contains("סלון") || name.contains("מגורים") || lower.contains("living")
+    {
+        "living_room".to_string()
+    } else if name.contains("שינה") || lower.contains("bed") {
+        "bedroom".to_string()
+    } else if name.contains("מטבח") || lower.contains("kitchen") {
+        "kitchen".to_string()
+    } else if name.contains("רחצה")
+        || name.contains("אמבטיה")
+        || name.contains("שירותים")
+        || lower.contains("bath")
+        || lower.contains("wc")
+    {
+        "bathroom".to_string()
+    } else if name.contains("מסדרון") || name.contains("פרוזדור") || lower.contains("corridor")
+    {
+        "corridor".to_string()
+    } else {
+        "room".to_string()
+    }
+}
+
+fn extract_presentation_layers(graph: &StepGraph) -> Vec<Layer> {
+    let mut layers = Vec::new();
+    let mut seen = HashSet::new();
+    for ent in graph.entities_of_type("IFCPRESENTATIONLAYERASSIGNMENT") {
+        if let Some(name) = ent.arg(0).and_then(|v| v.as_str()) {
+            if seen.insert(name.to_string()) {
+                layers.push(Layer {
+                    id: format!("layer-{}", layers.len() + 1),
+                    name: name.to_string(),
+                    color_rgba: [200, 200, 200, 255],
+                    line_weight_mm: 0.25,
+                    linetype: "Continuous".to_string(),
+                    visible: true,
+                    locked: false,
+                    frozen: false,
+                    plottable: true,
+                });
+            }
+        }
+    }
+    if layers.is_empty() {
+        layers.push(Layer {
+            id: "layer-arch".to_string(),
+            name: "A-ARCH".to_string(),
+            color_rgba: [210, 210, 210, 255],
+            line_weight_mm: 0.25,
+            linetype: "Continuous".to_string(),
+            visible: true,
+            locked: false,
+            frozen: false,
+            plottable: true,
+        });
+    }
+    layers
+}
