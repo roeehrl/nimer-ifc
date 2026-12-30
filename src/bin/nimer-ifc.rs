@@ -312,13 +312,14 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<bool, String> {
 
 fn read_input_text(path: &str) -> Result<String, String> {
     if path == "-" {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         io::stdin()
-            .read_to_string(&mut buf)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("failed reading stdin: {e}"))?;
-        Ok(buf)
+        Ok(nimer_ifc::decode_ifc_bytes(&buf))
     } else {
-        fs::read_to_string(path).map_err(|e| format!("failed reading '{path}': {e}"))
+        let raw = fs::read(path).map_err(|e| format!("failed reading '{path}': {e}"))?;
+        Ok(nimer_ifc::decode_ifc_bytes(&raw))
     }
 }
 

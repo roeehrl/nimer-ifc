@@ -1939,6 +1939,18 @@ fn make_bilingual_storey_name(raw_name: &str, long_name: &str, idx: usize) -> Bi
     if has_hebrew(primary) {
         let en = if !raw_name.is_empty() && !has_hebrew(raw_name) {
             raw_name.to_string()
+        } else if primary.contains("מרתף") {
+            "Basement".to_string()
+        } else if primary.contains("קרקע") {
+            "Ground Floor".to_string()
+        } else if primary.contains("כניסה") {
+            "Entrance Floor".to_string()
+        } else if primary.contains("גלריה") {
+            "Gallery".to_string()
+        } else if primary.contains("עליית גג") {
+            "Attic".to_string()
+        } else if primary.contains("גג") {
+            "Roof".to_string()
         } else {
             format!("Level {idx}")
         };
@@ -1947,10 +1959,15 @@ fn make_bilingual_storey_name(raw_name: &str, long_name: &str, idx: usize) -> Bi
             en,
         }
     } else if !primary.is_empty() {
+        let low = primary.to_ascii_lowercase();
         let he = if has_hebrew(raw_name) {
             raw_name.to_string()
-        } else if idx == 0 {
+        } else if low.contains("basement") || low == "b1" || low == "-1" {
+            "קומת מרתף".to_string()
+        } else if low.contains("ground") || idx == 0 {
             format!("קומת קרקע ({primary})")
+        } else if low.contains("roof") {
+            "גג".to_string()
         } else {
             format!("קומה {idx} ({primary})")
         };
@@ -1986,6 +2003,29 @@ fn classify_wall_role(
             Val::new(role, ValueSource::Import, conf)
                 .with_reason(format!("Pset_SourceProvenance.WallRole = '{role_str}'")),
             lock,
+        );
+    }
+
+    // 1b. Israeli shelter / blast wall name heuristic (when Pset_WallCommon lacks LoadBearing)
+    let wall_label = format!(
+        "{} {} {}",
+        wall_ent.arg(2).and_then(|v| v.as_str()).unwrap_or(""),
+        wall_ent.arg(3).and_then(|v| v.as_str()).unwrap_or(""),
+        wall_ent.arg(4).and_then(|v| v.as_str()).unwrap_or("")
+    );
+    if is_protected_room_name(&wall_label) || wall_label.contains("קיר הדף") {
+        return (
+            Val::new(
+                WallRole::ProtectedRoom,
+                ValueSource::Import,
+                Confidence::High,
+            )
+            .with_reason(format!("Shelter wall label '{wall_label}'")),
+            Some(Lock {
+                why: LockReason::ProtectedRoom,
+                source: ValueSource::Import,
+                unlocked: None,
+            }),
         );
     }
 
@@ -2594,6 +2634,13 @@ fn is_mep_sleeve_opening(open_ent: &StepEntity, width_m: f64, height_m: f64) -> 
         "צנרת",
         "צינור",
         "מיזוג",
+        "סינון",
+        "כניסת אוויר",
+        "שחרור אוויר",
+        "שחרור אויר",
+        "מעבר צנרת",
+        "4\"",
+        "8\"",
     ];
     sleeve_keywords.iter().any(|kw| text.contains(kw)) && width_m < 0.8 && height_m < 0.8
 }
@@ -3244,35 +3291,100 @@ fn determine_wall_side(axis: &[Curve2], room_pt: [f64; 2]) -> SpaceBoundarySide 
 
 fn is_protected_room_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if name.contains("מבואת ממ") || name.contains("מבואה ממ") {
+        return false;
+    }
     name.contains("ממ\"ד")
         || name.contains("ממ״ד")
+        || name.contains("ממ''ד")
         || name.contains("ממד")
+        || name.contains("ממ\"ק")
+        || name.contains("ממ״ק")
+        || name.contains("ממ''ק")
+        || name.contains("ממק")
+        || name.contains("ממ\"מ")
+        || name.contains("ממ״מ")
+        || name.contains("ממ''מ")
+        || name.contains("מממ")
+        || name.contains("מקלט")
         || name.contains("מרחב מוגן")
+        || name.contains("חדר מחוזק")
         || lower.contains("mamad")
+        || lower.contains("mamak")
+        || lower.contains("shelter")
         || lower.contains("protected")
 }
 
 fn infer_room_use(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    if is_protected_room_name(name) {
+    if name.contains("מבואת ממ") || name.contains("מבואה ממ") {
+        "corridor".to_string()
+    } else if is_protected_room_name(name) {
         "protected_room".to_string()
+    } else if name.contains("חדר רטוב")
+        || name.contains("רחצה")
+        || name.contains("אמבטיה")
+        || name.contains("אמבט")
+        || name.contains("מקלחת")
+        || name.contains("מקלחון")
+        || lower.contains("bath")
+        || lower.contains("wet")
+    {
+        "bathroom".to_string()
+    } else if name.contains("שירותים")
+        || name.contains("ש. אורחים")
+        || name.contains("בתי שימוש")
+        || lower.contains("toilet")
+        || lower.contains("wc")
+    {
+        "toilet".to_string()
+    } else if name.contains("מרפסת שירות")
+        || name.contains("מסתור כביסה")
+        || name.contains("חדר כביסה")
+        || name.contains("חדר מכונות")
+        || name.contains("חדר חשמל")
+        || name.contains("חדר משאבות")
+        || name.contains("חדר אשפה")
+        || name.contains("מז\"ח")
+        || name.contains("מז״ח")
+    {
+        "service".to_string()
+    } else if name.contains("מרפסת") || name.contains("גזוזטרה") || lower.contains("balcony")
+    {
+        "balcony".to_string()
+    } else if name.contains("מטבח") || lower.contains("kitchen") {
+        "kitchen".to_string()
+    } else if name.contains("מחסן")
+        || name.contains("מזווה")
+        || name.contains("חדר ארונות")
+        || lower.contains("storage")
+    {
+        "storage".to_string()
+    } else if name.contains("מסדרון")
+        || name.contains("פרוזדור")
+        || name.contains("מבואה")
+        || name.contains("לובי")
+        || lower.contains("corridor")
+        || lower.contains("hall")
+    {
+        "corridor".to_string()
+    } else if name.contains("פיר") || lower.contains("shaft") {
+        "shaft".to_string()
+    } else if name.contains("חדר מדרגות") || lower.contains("stair") {
+        "stair".to_string()
     } else if name.contains("סלון") || name.contains("מגורים") || lower.contains("living")
     {
         "living_room".to_string()
-    } else if name.contains("שינה") || lower.contains("bed") {
+    } else if name.contains("חדר שינה")
+        || name.contains("שינה")
+        || name.contains("חדר ילדים")
+        || name.contains("חדר הורים")
+        || lower.contains("bed")
+    {
         "bedroom".to_string()
-    } else if name.contains("מטבח") || lower.contains("kitchen") {
-        "kitchen".to_string()
-    } else if name.contains("רחצה")
-        || name.contains("אמבטיה")
-        || name.contains("שירותים")
-        || lower.contains("bath")
-        || lower.contains("wc")
+    } else if name.contains("חדר עבודה") || name.contains("גלריה") || name.contains("עליית גג")
     {
-        "bathroom".to_string()
-    } else if name.contains("מסדרון") || name.contains("פרוזדור") || lower.contains("corridor")
-    {
-        "corridor".to_string()
+        "habitable".to_string()
     } else {
         "room".to_string()
     }

@@ -405,6 +405,266 @@ pub fn is_ifc_root_entity(entity_type: &str) -> bool {
     )
 }
 
+/// Decode raw IFC STEP bytes into UTF-8 text.
+///
+/// Supports UTF-8 (with or without BOM), UTF-16LE/BE (with BOM), and legacy 8-bit Israeli
+/// STEP files containing raw Windows-1255 (`0xE0..=0xFA`, `0xD7`/`0xD8`), ISO-8859-8, or
+/// DOS-862 (`0x80..=0x9A`, `0x9E` -> `±`) bytes inside string literals.
+pub fn decode_ifc_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(&bytes[3..]) {
+            return s.to_string();
+        }
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let high_dos = bytes
+        .iter()
+        .filter(|&&b| (0x80..=0x9A).contains(&b) || b == 0x9E)
+        .count();
+    let high_1255 = bytes
+        .iter()
+        .filter(|&&b| (0xE0..=0xFA).contains(&b))
+        .count();
+    if high_dos > high_1255 && high_dos > 0 {
+        bytes.iter().map(|&b| decode_cp862_byte(b)).collect()
+    } else {
+        bytes.iter().map(|&b| decode_cp1255_byte(b)).collect()
+    }
+}
+
+fn decode_cp1255_byte(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0xA4 => '\u{20AA}', // ₪
+        0xAA => '\u{00D7}', // ×
+        0xBA => '\u{00F7}', // ÷
+        0xA0..=0xBF => b as char,
+        0xC0..=0xD6 => char::from_u32(0x05B0 + (b - 0xC0) as u32).unwrap_or(' '),
+        0xD7 => '\u{05F3}', // ׳
+        0xD8 => '\u{05F4}', // ״
+        0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap_or('?'),
+        0xFD => '\u{200E}',
+        0xFE => '\u{200F}',
+        _ => b as char,
+    }
+}
+
+fn decode_cp862_byte(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0x80..=0x9A => char::from_u32(0x05D0 + (b - 0x80) as u32).unwrap_or('?'),
+        0x9E => '\u{00B1}', // ±
+        0xF1 => '\u{00B1}',
+        0xF8 => '\u{00B0}', // °
+        0xFD => '\u{00B2}', // ²
+        _ => '\u{FFFD}',
+    }
+}
+
+fn is_hebrew_letter(ch: char) -> bool {
+    ('\u{05D0}'..='\u{05EA}').contains(&ch)
+}
+
+fn strip_bidi_and_normalize_hebrew(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    if !cleaned.chars().any(is_hebrew_letter) {
+        return cleaned;
+    }
+    // Normalize '' adjacent to Hebrew letters into " (e.g. ממ''ד -> ממ"ד).
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut quoted = String::with_capacity(cleaned.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
+            let prev_heb = i > 0 && is_hebrew_letter(chars[i - 1]);
+            let next_heb = i + 2 < chars.len() && is_hebrew_letter(chars[i + 2]);
+            if prev_heb || next_heb {
+                quoted.push('"');
+                i += 2;
+                continue;
+            }
+        }
+        quoted.push(chars[i]);
+        i += 1;
+    }
+    // Detect clearly reversed visual-order Hebrew architectural stems (never reversing logical text).
+    if looks_visual_hebrew(&quoted) {
+        reverse_visual_hebrew(&quoted)
+    } else {
+        quoted
+    }
+}
+
+fn looks_visual_hebrew(s: &str) -> bool {
+    const REVERSED_STEMS: &[&str] = &[
+        "ד\"ממ",
+        "ד״ממ",
+        "ק\"ממ",
+        "ק״ממ",
+        "מ\"ממ",
+        "מ״ממ",
+        "המוק",
+        "תמוק",
+        "עקרק",
+        "ףתרמ",
+        "ןולס",
+        "חבטמ",
+        "תספרמ",
+        "םיתוריש",
+        "החלקמ",
+        "היטבמא",
+        "בוטר",
+        "רדח",
+        "הניש",
+        "םירוגמ",
+        "םידילי",
+        "ןסחמ",
+        "הסיבכ",
+        "מ\"נק",
+        "מ״נק",
+        "ר\"מ",
+        "ר״מ",
+    ];
+    let mut rev_hits = 0usize;
+    let mut fwd_hits = 0usize;
+    const LOGICAL_STEMS: &[&str] = &[
+        "ממ\"ד",
+        "ממ״ד",
+        "ממ\"ק",
+        "ממ״ק",
+        "ממ\"מ",
+        "ממ״מ",
+        "קומה",
+        "קומת",
+        "קרקע",
+        "מרתף",
+        "סלון",
+        "מטבח",
+        "מרפסת",
+        "שירותים",
+        "מקלחת",
+        "אמבטיה",
+        "רטוב",
+        "חדר",
+        "שינה",
+        "מגורים",
+        "ילדים",
+        "מחסן",
+        "כביסה",
+        "קנ\"מ",
+        "קנ״מ",
+        "מ\"ר",
+        "מ״ר",
+    ];
+    for r in REVERSED_STEMS {
+        if s.contains(r) {
+            rev_hits += 1;
+        }
+    }
+    for f in LOGICAL_STEMS {
+        if s.contains(f) {
+            fwd_hits += 1;
+        }
+    }
+    if rev_hits > fwd_hits {
+        return true;
+    }
+    // Final letter (ךםןףץ) starting an unquoted Hebrew word strongly signals visual LTR storage.
+    for w in s.split(|c: char| !is_hebrew_letter(c) && !matches!(c, '"' | '״' | '\'' | '׳')) {
+        if w.contains('"') || w.contains('״') || w.contains('\'') || w.contains('׳') {
+            continue;
+        }
+        let letters: Vec<char> = w.chars().filter(|&c| is_hebrew_letter(c)).collect();
+        if letters.len() >= 2 && matches!(letters[0], 'ך' | 'ם' | 'ן' | 'ף' | 'ץ') && fwd_hits == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn reverse_visual_hebrew(visual: &str) -> String {
+    let chars: Vec<char> = visual.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let starts_signed = matches!(ch, '+' | '-' | '\u{00B1}')
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit();
+        if ch.is_ascii_alphanumeric() || starts_signed {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_ascii_alphanumeric()
+                    || (matches!(c, '.' | ':' | '/' | ',' | '-' | '+' | '\u{00B1}')
+                        && i + 1 < chars.len()
+                        && chars[i + 1].is_ascii_alphanumeric())
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut run: String = chars[start..i].iter().collect();
+            if i < chars.len()
+                && matches!(chars[i], '+' | '-' | '\u{00B1}')
+                && run.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                run = format!("{}{run}", chars[i]);
+                i += 1;
+            }
+            tokens.push(run);
+        } else {
+            let mirrored = match ch {
+                '(' => ')',
+                ')' => '(',
+                '[' => ']',
+                ']' => '[',
+                '{' => '}',
+                '}' => '{',
+                '<' => '>',
+                '>' => '<',
+                other => other,
+            };
+            tokens.push(mirrored.to_string());
+            i += 1;
+        }
+    }
+    tokens.into_iter().rev().collect()
+}
+
 /// Decode an ISO-10303-21 STEP string body (inside the outer single quotes `'...'`).
 ///
 /// Supports:
@@ -460,13 +720,39 @@ pub fn decode_step_string(raw_inner: &str) -> Result<String, String> {
                 }
                 b'X' => {
                     if i + 2 < len && bytes[i + 2] == b'\\' {
-                        // \X\HH
+                        // \X\HH (collect contiguous runs so Hebrew Windows-1255/ISO-8859-8 bytes decode cleanly)
                         if i + 4 >= len {
                             return Err("truncated \\X\\HH escape in STEP string".to_string());
                         }
-                        let byte_val = parse_hex_u8(&bytes[i + 3..i + 5])?;
-                        out.push(byte_val as char);
-                        i += 5;
+                        let first = parse_hex_u8(&bytes[i + 3..i + 5])?;
+                        let mut raw_run = vec![first];
+                        let mut j = i + 5;
+                        while j + 5 <= len
+                            && bytes[j] == b'\\'
+                            && bytes[j + 1] == b'X'
+                            && bytes[j + 2] == b'\\'
+                        {
+                            raw_run.push(parse_hex_u8(&bytes[j + 3..j + 5])?);
+                            j += 5;
+                        }
+                        let is_hebrew_run = code_page == b'H'
+                            || code_page == b'I'
+                            || raw_run.iter().any(|&x| (0xE0..=0xFA).contains(&x))
+                                && raw_run.iter().all(|&x| {
+                                    x < 0x80
+                                        || (0xE0..=0xFA).contains(&x)
+                                        || matches!(x, 0xD7 | 0xD8 | 0xA4 | 0xB0..=0xB3)
+                                });
+                        if is_hebrew_run {
+                            for &bv in &raw_run {
+                                out.push(decode_cp1255_byte(bv));
+                            }
+                        } else {
+                            for &bv in &raw_run {
+                                out.push(decode_iso8859_byte(bv, code_page));
+                            }
+                        }
+                        i = j;
                     } else if i + 3 < len && bytes[i + 2] == b'2' && bytes[i + 3] == b'\\' {
                         // \X2\HHHH...\X0\
                         i += 4;
@@ -550,7 +836,7 @@ pub fn decode_step_string(raw_inner: &str) -> Result<String, String> {
         }
     }
 
-    Ok(out)
+    Ok(strip_bidi_and_normalize_hebrew(&out))
 }
 
 /// Encode a Unicode `&str` into an ISO-10303-21 STEP string literal (including outer `'...'`),
@@ -716,9 +1002,11 @@ fn push_hex_u16(out: &mut String, unit: u16) {
 
 fn decode_iso8859_byte(byte: u8, code_page: u8) -> char {
     match code_page {
-        // ISO-8859-8 (Hebrew)
-        b'H' => match byte {
+        // ISO-8859-8 (Hebrew) — `\PH\` or `\PI\`
+        b'H' | b'I' => match byte {
             0xE0..=0xFA => char::from_u32(0x05D0 + (byte - 0xE0) as u32).unwrap_or('?'),
+            0xAA => '\u{00D7}',
+            0xBA => '\u{00F7}',
             _ => byte as char,
         },
         // Default ISO-8859-1 (Latin-1) maps 1:1 to Unicode U+0080..U+00FF
@@ -1379,5 +1667,23 @@ END-ISO-10303-21;
         assert_eq!(e10.arg(2).unwrap().as_bool(), Some(true));
         let e12 = graph.get(12).unwrap();
         assert_eq!(e12.arg(7).unwrap().as_str(), Some("סלון"));
+    }
+
+    #[test]
+    fn decodes_raw_cp1255_bytes_x_escapes_quotes_and_visual_hebrew() {
+        // Raw Windows-1255 bytes for "קומת קרקע"
+        let raw_cp1255 = [0xF7u8, 0xE5, 0xEE, 0xFA, 0x20, 0xF7, 0xF8, 0xF7, 0xF2];
+        assert_eq!(decode_ifc_bytes(&raw_cp1255), "קומת קרקע");
+
+        // \X\HH Hebrew Windows-1255 sequence for "ממ״ד" (0xEE 0xEE 0xD8 0xE3)
+        assert_eq!(decode_step_string(r"\X\EE\X\EE\X\D8\X\E3").unwrap(), "ממ״ד");
+
+        // STEP-escaped double single-quote ('''' -> '' -> ") inside Hebrew acronym and visual RTL reversal
+        assert_eq!(decode_step_string("ממ''''ד").unwrap(), "ממ\"ד");
+        assert_eq!(decode_step_string("ד\"ממ").unwrap(), "ממ\"ד");
+        assert_eq!(decode_step_string("בוטר רדח").unwrap(), "חדר רטוב");
+        assert_eq!(decode_step_string("\u{200F}סלון\u{200E}").unwrap(), "סלון");
+        // Logical Hebrew stays untouched
+        assert_eq!(decode_step_string("קומת קרקע").unwrap(), "קומת קרקע");
     }
 }

@@ -30,10 +30,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub use crate::step::decode_ifc_bytes;
 pub use crate::validator::{validate_ifc, ValidationIssue, ValidationReport};
 pub use crate::writer::{
     write_ifc, write_ifc_with_options, WriteIfcOptions, WrittenIfc, DEFAULT_SOURCE_PSET_NAME,
 };
+
+/// Inspect raw IFC bytes (supports UTF-8, UTF-16 BOM, Windows-1255, ISO-8859-8, and DOS-862).
+pub fn inspect_ifc_bytes(bytes: &[u8]) -> Result<IfcInspectSummary, IfcError> {
+    inspect_ifc(&decode_ifc_bytes(bytes))
+}
+
+/// Read raw IFC bytes (supports UTF-8, UTF-16 BOM, Windows-1255, ISO-8859-8, and DOS-862).
+pub fn read_ifc_bytes(bytes: &[u8]) -> Result<ReadIfcOutput, IfcError> {
+    read_ifc(&decode_ifc_bytes(bytes))
+}
+
+/// Validate raw IFC bytes (supports UTF-8, UTF-16 BOM, Windows-1255, ISO-8859-8, and DOS-862).
+pub fn validate_ifc_bytes(bytes: &[u8]) -> ValidationReport {
+    validate_ifc(&decode_ifc_bytes(bytes))
+}
 
 /// High-level summary returned by [`inspect_ifc`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
