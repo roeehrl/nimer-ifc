@@ -102,6 +102,33 @@ impl Mat4 {
         ])
     }
 
+    /// Transform a surface normal by the inverse-transpose of the upper-left 3x3 matrix.
+    /// Correct under rigid motion, non-uniform scaling, and mirroring (`det < 0`).
+    pub fn transform_normal(&self, n: [f64; 3]) -> [f64; 3] {
+        let a = &self.m;
+        let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+        let c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]);
+        let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+        let c10 = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]);
+        let c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+        let c12 = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]);
+        let c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+        let c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]);
+        let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+        if det.abs() < 1e-14 {
+            return self.transform_dir(n);
+        }
+        // Cofactor matrix IS det * (A^-1)^T; multiply by sign(det) so normal direction stays consistent
+        // for mirrored transforms (the caller also reverses triangle winding when det < 0).
+        let sign = if det < 0.0 { -1.0 } else { 1.0 };
+        normalize3([
+            sign * (c00 * n[0] + c01 * n[1] + c02 * n[2]),
+            sign * (c10 * n[0] + c11 * n[1] + c12 * n[2]),
+            sign * (c20 * n[0] + c21 * n[1] + c22 * n[2]),
+        ])
+    }
+
     /// Invert an affine rigid/scaled 3D matrix (falls back to identity if singular).
     pub fn inverse(&self) -> Mat4 {
         let a = [
@@ -397,6 +424,10 @@ pub fn resolve_cartesian_transform_operator(
                 .and_then(|v| v.as_ref())
                 .and_then(|did| read_direction3(graph, did))
                 .unwrap_or([1.0, 0.0, 0.0]);
+            let axis2 = ent
+                .arg(1)
+                .and_then(|v| v.as_ref())
+                .and_then(|did| read_direction3(graph, did));
             let origin = ent
                 .arg(2)
                 .and_then(|v| v.as_ref())
@@ -404,8 +435,15 @@ pub fn resolve_cartesian_transform_operator(
                 .unwrap_or([0.0, 0.0]);
             let s1 = ent.arg(3).and_then(|v| v.as_f64()).unwrap_or(1.0);
             let s2 = ent.arg(4).and_then(|v| v.as_f64()).unwrap_or(s1);
-            let x = scale3(normalize3([axis1[0], axis1[1], 0.0]), s1);
-            let y = scale3([-axis1[1], axis1[0], 0.0], s2);
+            let x_dir = normalize3([axis1[0], axis1[1], 0.0]);
+            let mut y_dir = [-x_dir[1], x_dir[0], 0.0];
+            if let Some(a2) = axis2 {
+                if dot3([a2[0], a2[1], 0.0], y_dir) < 0.0 {
+                    y_dir = scale3(y_dir, -1.0);
+                }
+            }
+            let x = scale3(x_dir, s1);
+            let y = scale3(y_dir, s2);
             Mat4::from_axes_and_origin(x, y, [0.0, 0.0, 1.0], [origin[0], origin[1], 0.0])
         }
         _ => Mat4::identity(),

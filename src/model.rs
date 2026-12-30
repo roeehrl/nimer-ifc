@@ -676,6 +676,23 @@ pub struct Space {
     pub lock: Option<Lock>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fixture {
+    pub id: Uuid,
+    pub label: String,
+    pub storey: Uuid,
+    pub kind: String,
+    pub center: [f64; 3],
+    pub width: f64,
+    pub depth: f64,
+    pub height: f64,
+    pub rotation_rad: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<EntityRefRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Lock>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Building {
     pub project_name: String,
@@ -696,6 +713,8 @@ pub struct Building {
     #[serde(default)]
     pub railings: Vec<Railing>,
     pub spaces: Vec<Space>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixtures: Vec<Fixture>,
 }
 
 // ============================================================================

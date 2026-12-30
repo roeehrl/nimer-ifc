@@ -1339,6 +1339,93 @@ pub fn write_ifc_with_options(
         report.counts.understood += 1;
     }
 
+    // 7b. Fixtures (`IfcFurnishingElement` / `IfcSanitaryTerminal` / `IfcTransportElement` / `IfcColumn` / `IfcBeam`)
+    for fixture in &doc.building.fixtures {
+        let storey_uuid = if storey_placements.contains_key(&fixture.storey) {
+            fixture.storey
+        } else {
+            fallback_storey_id
+        };
+        let st_pl = storey_placements[&storey_uuid];
+        let st_elev = storeys_cow
+            .iter()
+            .find(|s| s.id == storey_uuid)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+
+        let pref_id = preferred_non_pt_id(&fixture.refs, &pt_id_set);
+        let fix_id = sb.claim_preferred_id(pref_id);
+        let fix_guid = sb.alloc_guid(
+            first_ifc_guid(&fixture.refs),
+            Some(fixture.id),
+            &format!("fixture-{}", fixture.id),
+        );
+
+        let (sin_r, cos_r) = fixture.rotation_rad.sin_cos();
+        let dir_fx = sb.add(format!("IFCDIRECTION(({cos_r:.8},{sin_r:.8},0.))"));
+        let z_base = fixture.center[2] - 0.5 * fixture.height.max(0.05) - st_elev;
+        let orig_pt = sb.pt3(fixture.center[0], fixture.center[1], z_base);
+        let fix_ax = sb.add(format!(
+            "IFCAXIS2PLACEMENT3D(#{orig_pt},#{dir_z},#{dir_fx})"
+        ));
+        let fix_pl = sb.local_placement(Some(st_pl), fix_ax);
+
+        let mut bx = String::new();
+        let mut by = String::new();
+        let mut bz = String::new();
+        format_step_real(&mut bx, fixture.width.max(0.05));
+        format_step_real(&mut by, fixture.depth.max(0.05));
+        format_step_real(&mut bz, fixture.height.max(0.05));
+        let prof_id = sb.add(format!(
+            "IFCRECTANGLEPROFILEDEF(.AREA.,'FixtureProf',$,{bx},{by})"
+        ));
+        let solid = sb.add(format!(
+            "IFCEXTRUDEDAREASOLID(#{prof_id},#{world_wcs},#{dir_z},{bz})"
+        ));
+        let rep = sb.add(format!(
+            "IFCSHAPEREPRESENTATION(#{subctx_body},'Body','SweptSolid',(#{solid}))"
+        ));
+        let shape = sb.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}))"));
+
+        let g_enc = encode_step_string(&fix_guid);
+        let l_enc = encode_step_string(&fixture.label);
+        let k_enc = encode_step_string(&fixture.kind);
+        let stmt = match fixture.kind.as_str() {
+            "column" => format!("IFCCOLUMN({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.COLUMN.)"),
+            "beam" => format!("IFCBEAM({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.BEAM.)"),
+            "elevator" => format!(
+                "IFCTRANSPORTELEMENT({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.ELEVATOR.)"
+            ),
+            "toilet" => format!(
+                "IFCSANITARYTERMINAL({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.TOILETPAN.)"
+            ),
+            "sink" => format!(
+                "IFCSANITARYTERMINAL({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.WASHHANDBASIN.)"
+            ),
+            "shower" => format!(
+                "IFCSANITARYTERMINAL({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.SHOWER.)"
+            ),
+            "bath" => format!(
+                "IFCSANITARYTERMINAL({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.BATH.)"
+            ),
+            _ => format!("IFCFURNITURE({g_enc},$,{l_enc},$,{k_enc},#{fix_pl},#{shape},$,.NOTDEFINED.)"),
+        };
+        sb.put(fix_id, stmt);
+        write_source_pset(
+            &mut sb,
+            source_pset_name,
+            fix_id,
+            ValueSource::Import,
+            Confidence::High,
+            None,
+        );
+        storey_contained_elements
+            .entry(storey_uuid)
+            .or_default()
+            .push(fix_id);
+        report.counts.understood += 1;
+    }
+
     // 8. FreeShapes -> `IfcBuildingElementProxy` with `IfcTriangulatedFaceSet`
     for fshape in &doc.shapes {
         let storey_uuid = fshape

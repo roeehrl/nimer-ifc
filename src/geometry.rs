@@ -179,9 +179,9 @@ fn bridge_hole_into_ring(pts: &[[f64; 2]], ring: &mut Vec<u32>, hole: &[u32]) {
             continue;
         }
         if (b[1] - a[1]).abs() < 1e-12 {
-            if (a[1] - m[1]).abs() < 1e-9 {
-                let rx = a[0].min(b[0]);
-                if rx >= m[0] - 1e-9 && rx < best_intersect_x {
+            if (a[1] - m[1]).abs() < 1e-9 && a[0].max(b[0]) >= m[0] - 1e-9 {
+                let rx = a[0].min(b[0]).max(m[0]);
+                if rx < best_intersect_x {
                     best_intersect_x = rx;
                     candidate_ring_pos = Some(if a[0] >= b[0] {
                         i
@@ -224,6 +224,7 @@ fn bridge_hole_into_ring(pts: &[[f64; 2]], ring: &mut Vec<u32>, hole: &[u32]) {
     let p_cand = pts[ring[bridge_pos] as usize];
     let intersect_pt = [best_intersect_x.min(p_cand[0].max(m[0])), m[1]];
     let mut min_angle = f64::INFINITY;
+    let mut min_dist = f64::INFINITY;
     for (ri, &rv_id) in ring.iter().enumerate() {
         let rv = pts[rv_id as usize];
         if rv[0] < m[0] - 1e-9 {
@@ -234,13 +235,15 @@ fn bridge_hole_into_ring(pts: &[[f64; 2]], ring: &mut Vec<u32>, hole: &[u32]) {
         } else {
             (m, p_cand, intersect_pt)
         };
-        if (rv[0] - m[0]).hypot(rv[1] - m[1]) > 1e-9
+        let dist = (rv[0] - m[0]).hypot(rv[1] - m[1]);
+        if dist > 1e-9
             && (rv[0] - p_cand[0]).hypot(rv[1] - p_cand[1]) > 1e-9
             && point_in_triangle_2d(rv, t0, t1, t2)
         {
             let ang = (rv[1] - m[1]).abs().atan2((rv[0] - m[0]).max(1e-12));
-            if ang < min_angle {
+            if ang < min_angle - 1e-9 || ((ang - min_angle).abs() <= 1e-9 && dist < min_dist) {
                 min_angle = ang;
+                min_dist = dist;
                 bridge_pos = ri;
             }
         }
@@ -1147,25 +1150,47 @@ pub fn extract_product_axis_curves(
     world_mat: &Mat4,
     units: &UnitContext,
 ) -> Option<SampledCurve2D> {
+    extract_product_curve_by_idents(graph, product, world_mat, units, &["AXIS"])
+}
+
+/// Extract a 2D path curve from `'Axis'` or `'FootPrint'` representation (used by railings).
+pub fn extract_product_path_curves(
+    graph: &StepGraph,
+    product: &StepEntity,
+    world_mat: &Mat4,
+    units: &UnitContext,
+) -> Option<SampledCurve2D> {
+    extract_product_curve_by_idents(graph, product, world_mat, units, &["AXIS", "FOOTPRINT"])
+}
+
+fn extract_product_curve_by_idents(
+    graph: &StepGraph,
+    product: &StepEntity,
+    world_mat: &Mat4,
+    units: &UnitContext,
+    idents: &[&str],
+) -> Option<SampledCurve2D> {
     let rep_shape_id = product.arg(6).and_then(|v| v.as_ref())?;
     let rep_shape = graph.get(rep_shape_id)?;
     let rep_ids = rep_shape.arg(2).and_then(|v| v.as_ref_list())?;
 
-    for rid in rep_ids {
-        let Some(rep) = graph.get(rid) else {
-            continue;
-        };
-        let rep_ident = rep
-            .arg(1)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if rep_ident == "AXIS" {
-            if let Some(items) = rep.arg(3).and_then(|v| v.as_ref_list()) {
-                for item_id in items {
-                    let local = evaluate_curve_2d(graph, item_id, units);
-                    if local.points.len() >= 2 {
-                        return Some(transform_sampled_curve_2d(&local, world_mat));
+    for target_ident in idents {
+        for rid in &rep_ids {
+            let Some(rep) = graph.get(*rid) else {
+                continue;
+            };
+            let rep_ident = rep
+                .arg(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if rep_ident == *target_ident {
+                if let Some(items) = rep.arg(3).and_then(|v| v.as_ref_list()) {
+                    for item_id in items {
+                        let local = evaluate_curve_2d(graph, item_id, units);
+                        if local.points.len() >= 2 {
+                            return Some(transform_sampled_curve_2d(&local, world_mat));
+                        }
                     }
                 }
             }
@@ -1236,6 +1261,12 @@ fn find_extrusion_in_item(
                 .unwrap_or([0.0, 0.0, 1.0]);
             let ext_depth = ent.arg(3).and_then(|v| v.as_f64()).unwrap_or(0.0) * units.length_to_m;
             let combined = parent_mat.mul(&pos_mat);
+            let dir_world = combined.transform_dir(dir);
+            if dir_world[2].abs() < 0.5 {
+                // Horizontal extrusion (e.g. elevation profile extruded along wall thickness):
+                // caller should fall back to vertical planar face clustering on the 3D mesh.
+                return None;
+            }
 
             let world_prof = transform_profile_to_world_xy(&local_prof, &combined);
             let p_start = combined.transform_point([0.0, 0.0, 0.0]);
@@ -1448,7 +1479,7 @@ pub fn extrude_profile_to_mesh(profile: &Profile2D, ext_vec: [f64; 3], transform
     let mut mesh = Mesh3D::default();
 
     // 1. Bottom cap (at local z = 0, normal -ext_dir)
-    let cap_n_bottom = transform.transform_dir(if flip_extrude {
+    let cap_n_bottom = transform.transform_normal(if flip_extrude {
         [0.0, 0.0, 1.0]
     } else {
         [0.0, 0.0, -1.0]
@@ -1565,6 +1596,190 @@ fn tessellate_extruded_area_solid(
     extrude_profile_to_mesh(&profile, ext_vec, &full_mat)
 }
 
+/// A world-space half-space clipping plane extracted from `IfcBooleanClippingResult`.
+/// Retains the region `{ P : dot(P - plane_origin, keep_normal) >= 0 }`.
+#[derive(Debug, Clone)]
+pub struct HalfSpaceClip {
+    pub plane_origin: [f64; 3],
+    pub keep_normal: [f64; 3],
+    pub polygonal_bound: Option<(Mat4, Vec<[f64; 2]>)>,
+}
+
+/// Extract all half-space boolean clipping planes from a product's `'Body'` representation
+/// in evaluation order (innermost clip first, outermost clip last).
+pub fn extract_boolean_clips(
+    graph: &StepGraph,
+    product: &StepEntity,
+    world_mat: &Mat4,
+    units: &UnitContext,
+) -> Vec<HalfSpaceClip> {
+    let mut clips = Vec::new();
+    let Some(rep_shape_id) = product.arg(6).and_then(|v| v.as_ref()) else {
+        return clips;
+    };
+    let Some(rep_shape) = graph.get(rep_shape_id) else {
+        return clips;
+    };
+    let Some(rep_ids) = rep_shape.arg(2).and_then(|v| v.as_ref_list()) else {
+        return clips;
+    };
+    for rid in rep_ids {
+        let Some(rep) = graph.get(rid) else {
+            continue;
+        };
+        let rep_ident = rep
+            .arg(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            rep_ident.as_str(),
+            "AXIS" | "BOX" | "FOOTPRINT" | "SURVEYPOINTS" | "ANNOTATION"
+        ) {
+            continue;
+        }
+        if let Some(items) = rep.arg(3).and_then(|v| v.as_ref_list()) {
+            for item_id in items {
+                collect_boolean_clips_in_item(graph, item_id, world_mat, units, 0, &mut clips);
+            }
+        }
+    }
+    clips
+}
+
+fn collect_boolean_clips_in_item(
+    graph: &StepGraph,
+    item_id: u64,
+    parent_mat: &Mat4,
+    units: &UnitContext,
+    depth: usize,
+    out: &mut Vec<HalfSpaceClip>,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Some(ent) = graph.get(item_id) else {
+        return;
+    };
+    match ent.entity_type.as_str() {
+        "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT" => {
+            if let Some(first_id) = ent.arg(1).and_then(|v| v.as_ref()) {
+                collect_boolean_clips_in_item(graph, first_id, parent_mat, units, depth + 1, out);
+            }
+            let op = ent.arg(0).and_then(|v| v.as_enum()).unwrap_or("DIFFERENCE");
+            if op == "DIFFERENCE" {
+                if let Some(second_id) = ent.arg(2).and_then(|v| v.as_ref()) {
+                    if let Some(second) = graph.get(second_id) {
+                        if let Some(clip) = parse_halfspace_clip(graph, second, parent_mat, units) {
+                            out.push(clip);
+                        }
+                    }
+                }
+            }
+        }
+        "IFCMAPPEDITEM" => {
+            let (Some(map_id), Some(target_id)) = (
+                ent.arg(0).and_then(|v| v.as_ref()),
+                ent.arg(1).and_then(|v| v.as_ref()),
+            ) else {
+                return;
+            };
+            let Some(map_ent) = graph.get(map_id) else {
+                return;
+            };
+            let origin_mat = map_ent
+                .arg(0)
+                .and_then(|v| v.as_ref())
+                .map(|oid| resolve_axis2_placement(graph, oid, units))
+                .unwrap_or_else(Mat4::identity);
+            let target_mat = resolve_cartesian_transform_operator(graph, target_id, units);
+            let Some(mapped_rep_id) = map_ent.arg(1).and_then(|v| v.as_ref()) else {
+                return;
+            };
+            let Some(mapped_rep) = graph.get(mapped_rep_id) else {
+                return;
+            };
+            let next_mat = parent_mat.mul(&target_mat).mul(&origin_mat.inverse());
+            if let Some(sub_items) = mapped_rep.arg(3).and_then(|v| v.as_ref_list()) {
+                for sid in sub_items {
+                    collect_boolean_clips_in_item(graph, sid, &next_mat, units, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_halfspace_clip(
+    graph: &StepGraph,
+    second: &StepEntity,
+    parent_mat: &Mat4,
+    units: &UnitContext,
+) -> Option<HalfSpaceClip> {
+    if !matches!(
+        second.entity_type.as_str(),
+        "IFCHALFSPACESOLID" | "IFCPOLYGONALBOUNDEDHALFSPACE"
+    ) {
+        return None;
+    }
+    // BaseSurface(0): IfcPlane(Position), AgreementFlag(1): BOOLEAN
+    let surf_id = second.arg(0)?.as_ref()?;
+    let surf = graph.get(surf_id)?;
+    if surf.entity_type != "IFCPLANE" {
+        return None;
+    }
+    let plane_local = surf
+        .arg(0)
+        .and_then(|v| v.as_ref())
+        .map(|pid| resolve_axis2_placement(graph, pid, units))
+        .unwrap_or_else(Mat4::identity);
+    let plane_world = parent_mat.mul(&plane_local);
+    let plane_origin = plane_world.translation();
+    let raw_normal = normalize3(plane_world.z_axis());
+    if raw_normal == [0.0, 0.0, 0.0] {
+        return None;
+    }
+    let agreement = second.arg(1).and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Per ISO 10303-42 `half_space_solid`:
+    // AgreementFlag == TRUE  => plane normal points AWAY from half-space material,
+    //                           so subtracting the half-space KEEPS dot(P - P0, N) >= 0.
+    // AgreementFlag == FALSE => plane normal points INTO half-space material,
+    //                           so subtracting the half-space KEEPS dot(P - P0, -N) >= 0.
+    let keep_normal = if agreement {
+        raw_normal
+    } else {
+        scale3(raw_normal, -1.0)
+    };
+
+    let polygonal_bound = if second.entity_type == "IFCPOLYGONALBOUNDEDHALFSPACE" {
+        let b_pos = second
+            .arg(2)
+            .and_then(|v| v.as_ref())
+            .map(|pid| resolve_axis2_placement(graph, pid, units))
+            .unwrap_or_else(Mat4::identity);
+        let b_world_inv = parent_mat.mul(&b_pos).inverse();
+        let b_poly = second
+            .arg(3)
+            .and_then(|v| v.as_ref())
+            .map(|cid| clean_ring_2d(&evaluate_curve_2d(graph, cid, units).points))
+            .unwrap_or_default();
+        if b_poly.len() >= 3 {
+            Some((b_world_inv, b_poly))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(HalfSpaceClip {
+        plane_origin,
+        keep_normal,
+        polygonal_bound,
+    })
+}
+
 fn tessellate_boolean_result(
     graph: &StepGraph,
     ent: &StepEntity,
@@ -1589,68 +1804,14 @@ fn tessellate_boolean_result(
         return first_mesh;
     };
 
-    match second.entity_type.as_str() {
-        "IFCHALFSPACESOLID" | "IFCPOLYGONALBOUNDEDHALFSPACE" => {
-            // BaseSurface(0): IfcPlane(Position), AgreementFlag(1): BOOLEAN
-            let Some(surf_id) = second.arg(0).and_then(|v| v.as_ref()) else {
-                return first_mesh;
-            };
-            let Some(surf) = graph.get(surf_id) else {
-                return first_mesh;
-            };
-            if surf.entity_type != "IFCPLANE" {
-                return first_mesh;
-            }
-            let plane_local = surf
-                .arg(0)
-                .and_then(|v| v.as_ref())
-                .map(|pid| resolve_axis2_placement(graph, pid, units))
-                .unwrap_or_else(Mat4::identity);
-            let plane_world = parent_mat.mul(&plane_local);
-            let plane_origin = plane_world.translation();
-            let raw_normal = plane_world.z_axis();
-            let agreement = second.arg(1).and_then(|v| v.as_bool()).unwrap_or(false);
-
-            // Per ISO 10303-42 `half_space_solid`:
-            // AgreementFlag == TRUE  => plane normal points AWAY from half-space material,
-            //                           so subtracting the half-space KEEPS dot(P - P0, N) >= 0.
-            // AgreementFlag == FALSE => plane normal points INTO half-space material,
-            //                           so subtracting the half-space KEEPS dot(P - P0, -N) >= 0.
-            let keep_normal = if agreement {
-                raw_normal
-            } else {
-                scale3(raw_normal, -1.0)
-            };
-
-            let boundary_filter = if second.entity_type == "IFCPOLYGONALBOUNDEDHALFSPACE" {
-                let b_pos = second
-                    .arg(2)
-                    .and_then(|v| v.as_ref())
-                    .map(|pid| resolve_axis2_placement(graph, pid, units))
-                    .unwrap_or_else(Mat4::identity);
-                let b_world_inv = parent_mat.mul(&b_pos).inverse();
-                let b_poly = second
-                    .arg(3)
-                    .and_then(|v| v.as_ref())
-                    .map(|cid| clean_ring_2d(&evaluate_curve_2d(graph, cid, units).points))
-                    .unwrap_or_default();
-                if b_poly.len() >= 3 {
-                    Some((b_world_inv, b_poly))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            clip_mesh_by_halfspace(
-                &first_mesh,
-                plane_origin,
-                keep_normal,
-                boundary_filter.as_ref(),
-            )
-        }
-        _ => first_mesh,
+    match parse_halfspace_clip(graph, second, parent_mat, units) {
+        Some(clip) => clip_mesh_by_halfspace(
+            &first_mesh,
+            clip.plane_origin,
+            clip.keep_normal,
+            clip.polygonal_bound.as_ref(),
+        ),
+        None => first_mesh,
     }
 }
 
@@ -1827,6 +1988,7 @@ fn tessellate_shell(
     let Some(face_ids) = shell.arg(0).and_then(|v| v.as_ref_list()) else {
         return;
     };
+    let flip_winding = parent_mat.determinant3() < 0.0;
     for fid in face_ids {
         let Some(face) = graph.get(fid) else {
             continue;
@@ -1856,7 +2018,7 @@ fn tessellate_shell(
                 .filter_map(|&pid| read_cartesian_point3(graph, pid, units))
                 .map(|p| parent_mat.transform_point(p))
                 .collect();
-            if !orientation {
+            if !orientation ^ flip_winding {
                 pts.reverse();
             }
             if pts.len() < 3 {
@@ -2034,6 +2196,7 @@ fn tessellate_polygonal_face_set(
     };
 
     let mut mesh = Mesh3D::default();
+    let flip_winding = parent_mat.determinant3() < 0.0;
     if let Some(face_ids) = ent.arg(2).and_then(|v| v.as_ref_list()) {
         for fid in face_ids {
             let Some(face_ent) = graph.get(fid) else {
@@ -2042,23 +2205,29 @@ fn tessellate_polygonal_face_set(
             let Some(outer_list) = face_ent.arg(0).and_then(|v| v.as_list()) else {
                 continue;
             };
-            let outer_pts: Vec<[f64; 3]> = outer_list
+            let mut outer_pts: Vec<[f64; 3]> = outer_list
                 .iter()
                 .filter_map(|x| x.as_i64())
                 .filter_map(resolve_pt)
                 .collect();
+            if flip_winding {
+                outer_pts.reverse();
+            }
 
             let mut holes: Vec<Vec<[f64; 3]>> = Vec::new();
             if face_ent.entity_type == "IFCINDEXEDPOLYGONALFACEWITHVOIDS" {
                 if let Some(inner_loops) = face_ent.arg(1).and_then(|v| v.as_list()) {
                     for loop_val in inner_loops {
                         if let Some(loop_indices) = loop_val.as_list() {
-                            let h_pts: Vec<[f64; 3]> = loop_indices
+                            let mut h_pts: Vec<[f64; 3]> = loop_indices
                                 .iter()
                                 .filter_map(|x| x.as_i64())
                                 .filter_map(resolve_pt)
                                 .collect();
                             if h_pts.len() >= 3 {
+                                if flip_winding {
+                                    h_pts.reverse();
+                                }
                                 holes.push(h_pts);
                             }
                         }
@@ -2264,4 +2433,546 @@ pub fn push_quad(mesh: &mut Mesh3D, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3
     mesh.normals.extend_from_slice(&[n, n, n, n]);
     mesh.indices.push([base, base + 1, base + 2]);
     mesh.indices.push([base, base + 2, base + 3]);
+}
+
+// ============================================================================
+// Analytical Wall Axis, Vertical Face Clustering & Footprint Extraction
+// ============================================================================
+
+/// Derive a wall's centerline segment and perpendicular thickness from a 2D footprint profile.
+/// Accumulates total edge length per undirected direction (modulo PI, 0.5° tolerance) so arbitrary
+/// angles (e.g. `1.37°`), swapped local X/Y axes, and notched/segmented profiles are handled
+/// without any Manhattan snapping.
+pub fn derive_principal_axis_from_profile(profile: &Profile2D) -> Option<(Vec<Curve2>, f64)> {
+    let pts = &profile.outer;
+    if pts.len() < 3 {
+        return None;
+    }
+
+    // (accumulated_len, weighted_ux, weighted_uy) in canonical half-plane (ux > 0 or ux == 0 && uy > 0)
+    let mut buckets: Vec<(f64, f64, f64)> = Vec::new();
+    let cos_tol = (0.5_f64.to_radians()).cos();
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len < 1e-5 {
+            continue;
+        }
+        let mut ux = dx / len;
+        let mut uy = dy / len;
+        if ux < -1e-9 || (ux.abs() <= 1e-9 && uy < 0.0) {
+            ux = -ux;
+            uy = -uy;
+        }
+        if let Some(bucket) = buckets.iter_mut().find(|(w, bx, by)| {
+            let bl = bx.hypot(*by).max(1e-12);
+            let dot = (ux * (*bx) + uy * (*by)) / bl;
+            let _ = w;
+            dot >= cos_tol
+        }) {
+            bucket.0 += len;
+            bucket.1 += ux * len;
+            bucket.2 += uy * len;
+        } else {
+            buckets.push((len, ux * len, uy * len));
+        }
+    }
+
+    let (_, wx, wy) = buckets
+        .into_iter()
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))?;
+    let wlen = wx.hypot(wy);
+    if wlen < 1e-5 {
+        return None;
+    }
+    let dir = [wx / wlen, wy / wlen];
+    let perp = [-dir[1], dir[0]];
+    let origin = pts[0];
+
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &p in pts {
+        let rx = p[0] - origin[0];
+        let ry = p[1] - origin[1];
+        let u = rx * dir[0] + ry * dir[1];
+        let v = rx * perp[0] + ry * perp[1];
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    if max_u - min_u < 1e-5 {
+        return None;
+    }
+    let mid_v = 0.5 * (min_v + max_v);
+    let start = [
+        origin[0] + dir[0] * min_u + perp[0] * mid_v,
+        origin[1] + dir[1] * min_u + perp[1] * mid_v,
+    ];
+    let end = [
+        origin[0] + dir[0] * max_u + perp[0] * mid_v,
+        origin[1] + dir[1] * max_u + perp[1] * mid_v,
+    ];
+    let thick = (max_v - min_v).max(0.02);
+    Some((vec![Curve2::Line { start, end }], thick))
+}
+
+/// Derive a wall's exact centerline axis and thickness by clustering opposite parallel vertical
+/// planar faces on a B-Rep / `IfcFacetedBrep` / `IfcPolygonalFaceSet` / `IfcTriangulatedFaceSet`
+/// mesh. Preserves arbitrary wall angles without Manhattan snapping.
+pub fn derive_wall_axis_from_vertical_faces(mesh: &Mesh3D) -> Option<(Vec<Curve2>, f64)> {
+    if mesh.indices.is_empty() || mesh.positions.len() < 3 {
+        return None;
+    }
+
+    #[derive(Clone)]
+    struct PlaneCluster {
+        normal_sum: [f64; 2],
+        area: f64,
+        point_weighted: [f64; 2],
+        pts_xy: Vec<[f64; 2]>,
+    }
+
+    impl PlaneCluster {
+        fn normal(&self) -> [f64; 2] {
+            let l = self.normal_sum[0].hypot(self.normal_sum[1]).max(1e-12);
+            [self.normal_sum[0] / l, self.normal_sum[1] / l]
+        }
+        fn centroid(&self) -> [f64; 2] {
+            let a = self.area.max(1e-12);
+            [self.point_weighted[0] / a, self.point_weighted[1] / a]
+        }
+    }
+
+    let cos_same = (1.0_f64.to_radians()).cos();
+    let cos_opp = -(1.5_f64.to_radians()).cos();
+    let mut clusters: Vec<PlaneCluster> = Vec::new();
+
+    for tri in &mesh.indices {
+        let p0 = mesh.positions[tri[0] as usize];
+        let p1 = mesh.positions[tri[1] as usize];
+        let p2 = mesh.positions[tri[2] as usize];
+        let cross = cross3(sub3(p1, p0), sub3(p2, p0));
+        let dbl_area = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if dbl_area < 1e-8 {
+            continue;
+        }
+        let area = 0.5 * dbl_area;
+        let n = [
+            cross[0] / dbl_area,
+            cross[1] / dbl_area,
+            cross[2] / dbl_area,
+        ];
+        // Keep vertical faces (near-horizontal normal)
+        if n[2].abs() > 0.15 {
+            continue;
+        }
+        let nl = n[0].hypot(n[1]);
+        if nl < 1e-6 {
+            continue;
+        }
+        let nh = [n[0] / nl, n[1] / nl];
+        let c = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0];
+        let d = nh[0] * c[0] + nh[1] * c[1];
+
+        let mut merged = false;
+        for cl in &mut clusters {
+            let cn = cl.normal();
+            if cn[0] * nh[0] + cn[1] * nh[1] >= cos_same {
+                let cc = cl.centroid();
+                let cd = cn[0] * cc[0] + cn[1] * cc[1];
+                if (d - cd).abs() <= 0.015 {
+                    cl.normal_sum[0] += nh[0] * area;
+                    cl.normal_sum[1] += nh[1] * area;
+                    cl.point_weighted[0] += c[0] * area;
+                    cl.point_weighted[1] += c[1] * area;
+                    cl.area += area;
+                    cl.pts_xy.push([p0[0], p0[1]]);
+                    cl.pts_xy.push([p1[0], p1[1]]);
+                    cl.pts_xy.push([p2[0], p2[1]]);
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if !merged {
+            clusters.push(PlaneCluster {
+                normal_sum: [nh[0] * area, nh[1] * area],
+                area,
+                point_weighted: [c[0] * area, c[1] * area],
+                pts_xy: vec![[p0[0], p0[1]], [p1[0], p1[1]], [p2[0], p2[1]]],
+            });
+        }
+    }
+
+    // Score opposite parallel vertical plane pairs by min(area_i, area_j) * tangent overlap
+    let mut best_score = 0.0_f64;
+    let mut best_result: Option<(Vec<Curve2>, f64)> = None;
+
+    for i in 0..clusters.len() {
+        let ni = clusters[i].normal();
+        let ci = clusters[i].centroid();
+        for j in (i + 1)..clusters.len() {
+            let nj = clusters[j].normal();
+            if ni[0] * nj[0] + ni[1] * nj[1] > cos_opp {
+                continue;
+            }
+            let avg_n_raw = [ni[0] - nj[0], ni[1] - nj[1]];
+            let anl = avg_n_raw[0].hypot(avg_n_raw[1]);
+            if anl < 1e-6 {
+                continue;
+            }
+            let n_dir = [avg_n_raw[0] / anl, avg_n_raw[1] / anl];
+            let t_dir = [-n_dir[1], n_dir[0]];
+            let cj = clusters[j].centroid();
+            let dist = ((ci[0] - cj[0]) * n_dir[0] + (ci[1] - cj[1]) * n_dir[1]).abs();
+            if !(0.03..=1.5).contains(&dist) {
+                continue;
+            }
+
+            let span = |pts: &[[f64; 2]]| -> (f64, f64) {
+                let mut mn = f64::INFINITY;
+                let mut mx = f64::NEG_INFINITY;
+                for p in pts {
+                    let u = p[0] * t_dir[0] + p[1] * t_dir[1];
+                    mn = mn.min(u);
+                    mx = mx.max(u);
+                }
+                (mn, mx)
+            };
+            let (i_min, i_max) = span(&clusters[i].pts_xy);
+            let (j_min, j_max) = span(&clusters[j].pts_xy);
+            let overlap = i_max.min(j_max) - i_min.max(j_min);
+            if overlap <= 0.05 {
+                continue;
+            }
+            let score = clusters[i].area.min(clusters[j].area) * overlap;
+            if score > best_score {
+                best_score = score;
+                let d_i = ci[0] * n_dir[0] + ci[1] * n_dir[1];
+                let d_j = cj[0] * n_dir[0] + cj[1] * n_dir[1];
+                let mid_n = 0.5 * (d_i + d_j);
+                let s_min = i_min.min(j_min);
+                let s_max = i_max.max(j_max);
+                let start = [
+                    t_dir[0] * s_min + n_dir[0] * mid_n,
+                    t_dir[1] * s_min + n_dir[1] * mid_n,
+                ];
+                let end = [
+                    t_dir[0] * s_max + n_dir[0] * mid_n,
+                    t_dir[1] * s_max + n_dir[1] * mid_n,
+                ];
+                best_result = Some((vec![Curve2::Line { start, end }], dist));
+            }
+        }
+    }
+
+    best_result
+}
+
+/// Extracted 2D outer polygon and inner hole loops: `(outer_ring, hole_rings)`.
+pub type FootprintWithHoles = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
+
+/// Extract a true 2D horizontal footprint polygon and any inner hole loops by chaining the
+/// boundary edges of the largest horizontal planar face level in `mesh`.
+pub fn extract_horizontal_footprint_with_holes(mesh: &Mesh3D) -> Option<FootprintWithHoles> {
+    use std::collections::HashMap;
+
+    if mesh.indices.is_empty() || mesh.positions.len() < 3 {
+        return None;
+    }
+
+    struct HorizTri {
+        p: [[f64; 2]; 3],
+        z_avg: f64,
+        area: f64,
+        upward: bool,
+    }
+
+    let mut tris_strict: Vec<HorizTri> = Vec::new();
+    let mut tris_sloped_up: Vec<HorizTri> = Vec::new();
+
+    for tri in &mesh.indices {
+        let p0 = mesh.positions[tri[0] as usize];
+        let p1 = mesh.positions[tri[1] as usize];
+        let p2 = mesh.positions[tri[2] as usize];
+        let cross = cross3(sub3(p1, p0), sub3(p2, p0));
+        let dbl_area = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if dbl_area < 1e-8 {
+            continue;
+        }
+        let nz = cross[2] / dbl_area;
+        let area_xy =
+            0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+        if area_xy < 1e-8 {
+            continue;
+        }
+        let z_avg = (p0[2] + p1[2] + p2[2]) / 3.0;
+        let item = HorizTri {
+            p: [[p0[0], p0[1]], [p1[0], p1[1]], [p2[0], p2[1]]],
+            z_avg,
+            area: area_xy,
+            upward: nz >= 0.0,
+        };
+        if nz.abs() > 0.7 {
+            tris_strict.push(item);
+        } else if nz > 0.2 {
+            tris_sloped_up.push(HorizTri {
+                upward: true,
+                ..item
+            });
+        }
+    }
+
+    // Cluster strict horizontal triangles by (upward, Z elevation within 0.03 m)
+    let selected: Vec<&HorizTri> = if !tris_strict.is_empty() {
+        let mut level_groups: Vec<(bool, f64, f64, Vec<usize>)> = Vec::new();
+        for (idx, t) in tris_strict.iter().enumerate() {
+            if let Some(g) = level_groups
+                .iter_mut()
+                .find(|(up, z, _, _)| *up == t.upward && (*z - t.z_avg).abs() <= 0.03)
+            {
+                let new_area = g.2 + t.area;
+                g.1 = (g.1 * g.2 + t.z_avg * t.area) / new_area;
+                g.2 = new_area;
+                g.3.push(idx);
+            } else {
+                level_groups.push((t.upward, t.z_avg, t.area, vec![idx]));
+            }
+        }
+        let best = level_groups
+            .into_iter()
+            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))?;
+        best.3.into_iter().map(|i| &tris_strict[i]).collect()
+    } else if !tris_sloped_up.is_empty() {
+        tris_sloped_up.iter().collect()
+    } else {
+        return None;
+    };
+
+    // Quantize 2D coordinates to 0.1 mm grid for reliable edge cancellation
+    type QPt = (i64, i64);
+    let q = |p: [f64; 2]| -> QPt {
+        (
+            (p[0] * 10_000.0).round() as i64,
+            (p[1] * 10_000.0).round() as i64,
+        )
+    };
+    let unq = |qp: QPt| -> [f64; 2] { [qp.0 as f64 / 10_000.0, qp.1 as f64 / 10_000.0] };
+
+    // Directed edge net count: interior shared edges cancel to 0!
+    // We orient all triangles CCW in XY before counting so outer boundaries flow CCW and holes flow CW.
+    let mut edge_counts: HashMap<(QPt, QPt), i32> = HashMap::new();
+    for t in &selected {
+        let [a, b, c] = t.p;
+        let area2 = orient_2d(a, b, c);
+        let ring = if area2 >= 0.0 { [a, b, c] } else { [a, c, b] };
+        for i in 0..3 {
+            let qa = q(ring[i]);
+            let qb = q(ring[(i + 1) % 3]);
+            if qa == qb {
+                continue;
+            }
+            if let Some(rev) = edge_counts.get_mut(&(qb, qa)) {
+                *rev -= 1;
+                if *rev == 0 {
+                    edge_counts.remove(&(qb, qa));
+                }
+            } else {
+                *edge_counts.entry((qa, qb)).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut adj: HashMap<QPt, Vec<QPt>> = HashMap::new();
+    for ((a, b), count) in edge_counts {
+        if count > 0 {
+            let entry = adj.entry(a).or_default();
+            for _ in 0..count {
+                entry.push(b);
+            }
+        }
+    }
+
+    // Chain directed boundary edges into simple closed polygon loops
+    let mut raw_loops: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut starts: Vec<QPt> = adj.keys().copied().collect();
+    starts.sort();
+
+    for start in starts {
+        while let Some(first_next) = adj.get_mut(&start).and_then(Vec::pop) {
+            let mut loop_pts: Vec<QPt> = vec![start, first_next];
+            let mut prev = start;
+            let mut curr = first_next;
+            let mut guard = 10_000usize;
+            while curr != start && guard > 0 {
+                guard -= 1;
+                let Some(candidates) = adj.get_mut(&curr) else {
+                    break;
+                };
+                if candidates.is_empty() {
+                    break;
+                }
+                let next_idx = if candidates.len() == 1 {
+                    0
+                } else {
+                    // Pick sharpest left/right turn to keep simple loops separate at touching vertices
+                    let in_dx = (curr.0 - prev.0) as f64;
+                    let in_dy = (curr.1 - prev.1) as f64;
+                    let in_ang = in_dy.atan2(in_dx);
+                    candidates
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, &a), (_, &b)| {
+                            let turn = |p: QPt| {
+                                let out_ang = ((p.1 - curr.1) as f64).atan2((p.0 - curr.0) as f64);
+                                let mut d = out_ang - in_ang;
+                                while d <= -PI {
+                                    d += TAU;
+                                }
+                                while d > PI {
+                                    d -= TAU;
+                                }
+                                d
+                            };
+                            turn(a)
+                                .partial_cmp(&turn(b))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0)
+                };
+                let next = candidates.swap_remove(next_idx);
+                if next == start {
+                    curr = start;
+                    break;
+                }
+                loop_pts.push(next);
+                prev = curr;
+                curr = next;
+            }
+            if curr == start && loop_pts.len() >= 3 {
+                let pts_2d: Vec<[f64; 2]> = loop_pts.into_iter().map(unq).collect();
+                let simplified = simplify_collinear_ring_2d(&pts_2d, 1e-4);
+                if simplified.len() >= 3 && signed_area_2d(&simplified).abs() > 1e-4 {
+                    raw_loops.push(simplified);
+                }
+            }
+        }
+    }
+
+    if raw_loops.is_empty() {
+        return None;
+    }
+
+    raw_loops.sort_by(|a, b| {
+        signed_area_2d(b)
+            .abs()
+            .partial_cmp(&signed_area_2d(a).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut outer = raw_loops.remove(0);
+    if signed_area_2d(&outer) < 0.0 {
+        outer.reverse();
+    }
+    let mut holes = Vec::new();
+    for mut loop_pts in raw_loops {
+        if loop_pts.len() >= 3 && point_in_polygon_2d(loop_pts[0], &outer) {
+            if signed_area_2d(&loop_pts) > 0.0 {
+                loop_pts.reverse();
+            }
+            holes.push(loop_pts);
+        }
+    }
+
+    Some((outer, holes))
+}
+
+fn simplify_collinear_ring_2d(ring: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    let mut pts = clean_ring_2d(ring);
+    if pts.len() <= 3 {
+        return pts;
+    }
+    let mut changed = true;
+    while changed && pts.len() > 3 {
+        changed = false;
+        let n = pts.len();
+        let mut keep = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = pts[(i + n - 1) % n];
+            let b = pts[i];
+            let c = pts[(i + 1) % n];
+            let abx = c[0] - a[0];
+            let aby = c[1] - a[1];
+            let len = abx.hypot(aby);
+            let dist = if len > 1e-9 {
+                ((b[0] - a[0]) * aby - (b[1] - a[1]) * abx).abs() / len
+            } else {
+                (b[0] - a[0]).hypot(b[1] - a[1])
+            };
+            if dist > tol {
+                keep.push(b);
+            } else {
+                changed = true;
+            }
+        }
+        if keep.len() >= 3 {
+            pts = keep;
+        } else {
+            break;
+        }
+    }
+    pts
+}
+
+/// Derive a 2D principal axis centerline `[start, end]` at elevation `z_level` from a mesh's
+/// XY vertex covariance (2D PCA). Avoids world AABB diagonal artifacts on rotated railings/bars.
+pub fn derive_principal_line_from_mesh(mesh: &Mesh3D, z_level: f64) -> Option<Vec<[f64; 3]>> {
+    if mesh.positions.len() < 2 {
+        return None;
+    }
+    let n = mesh.positions.len() as f64;
+    let mut mx = 0.0;
+    let mut my = 0.0;
+    for p in &mesh.positions {
+        mx += p[0];
+        my += p[1];
+    }
+    mx /= n;
+    my /= n;
+
+    let mut cxx = 0.0;
+    let mut cxy = 0.0;
+    let mut cyy = 0.0;
+    for p in &mesh.positions {
+        let dx = p[0] - mx;
+        let dy = p[1] - my;
+        cxx += dx * dx;
+        cxy += dx * dy;
+        cyy += dy * dy;
+    }
+    let angle = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let ux = angle.cos();
+    let uy = angle.sin();
+
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    for p in &mesh.positions {
+        let u = (p[0] - mx) * ux + (p[1] - my) * uy;
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+    }
+    if max_u - min_u < 1e-5 {
+        return None;
+    }
+    Some(vec![
+        [mx + ux * min_u, my + uy * min_u, z_level],
+        [mx + ux * max_u, my + uy * max_u, z_level],
+    ])
 }

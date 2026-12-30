@@ -464,6 +464,51 @@ fn collect_render_items(
         }
     }
 
+    for fixture in &doc.building.fixtures {
+        if storey_filter.is_some_and(|sf| sf != fixture.storey) {
+            continue;
+        }
+        let mesh = precomputed
+            .and_then(|m| m.get(&fixture.id))
+            .cloned()
+            .unwrap_or_else(|| {
+                let hw = 0.5 * fixture.width.max(0.05);
+                let hd = 0.5 * fixture.depth.max(0.05);
+                let (s, c) = fixture.rotation_rad.sin_cos();
+                let rot = |x: f64, y: f64| -> [f64; 2] {
+                    [
+                        fixture.center[0] + x * c - y * s,
+                        fixture.center[1] + x * s + y * c,
+                    ]
+                };
+                let prof = Profile2D {
+                    outer: vec![rot(-hw, -hd), rot(hw, -hd), rot(hw, hd), rot(-hw, hd)],
+                    holes: Vec::new(),
+                    outer_curves: Vec::new(),
+                    hole_curves: Vec::new(),
+                };
+                let z0 = fixture.center[2] - 0.5 * fixture.height.max(0.05);
+                extrude_profile_to_mesh(
+                    &prof,
+                    [0.0, 0.0, fixture.height.max(0.05)],
+                    &Mat4::from_translation([0.0, 0.0, z0]),
+                )
+            });
+        if !mesh.is_empty() {
+            items.push(RenderItem {
+                entity_id: fixture.id,
+                ifc_guid: fixture.refs.first().and_then(|r| r.ifc_guid.clone()),
+                label: fixture.label.clone(),
+                kind: "fixture",
+                material_idx: 7,
+                storey_id: Some(fixture.storey),
+                source: ValueSource::Import,
+                locked: fixture.lock.is_some(),
+                mesh,
+            });
+        }
+    }
+
     for shape in &doc.shapes {
         if let Some(sf) = storey_filter {
             if shape.storey != Some(sf) {

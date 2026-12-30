@@ -3,16 +3,20 @@
 //! and a bilingual [`FileReport`].
 
 use crate::geometry::{
-    build_wall_mesh_with_openings, clean_ring_2d, extract_primary_extrusion,
-    extract_product_axis_curves, extract_product_mesh, mesh_to_faceset, signed_area_2d,
+    build_wall_mesh_with_openings, clean_ring_2d, clip_mesh_by_halfspace,
+    derive_principal_axis_from_profile, derive_principal_line_from_mesh,
+    derive_wall_axis_from_vertical_faces, extract_boolean_clips,
+    extract_horizontal_footprint_with_holes, extract_primary_extrusion,
+    extract_product_axis_curves, extract_product_mesh, extract_product_path_curves,
+    mesh_to_faceset, signed_area_2d, HalfSpaceClip, Profile2D, SampledCurve2D,
 };
 use crate::guid::{decompress_guid, deterministic_uuid};
 use crate::model::{
     polygon_to_curves, BilingualText, CanonicalDocument, Confidence, Curve2, EntityRefRecord,
-    FileReport, Flight, FreeShape, JoinEnd, JoinKind, Layer, Lock, LockReason, Mesh3D, Opening,
-    OpeningKind, PassThroughEntity, PassThroughStore, Railing, ReportItem, ReportStatus, Roof,
-    RoofForm, Slab, Space, SpaceBoundarySide, SpaceWallBoundary, Stair, Storey, Swing, Transform2,
-    Val, ValueSource, Wall, WallJoin, WallRole,
+    FileReport, Fixture, Flight, FreeShape, JoinEnd, JoinKind, Layer, Lock, LockReason, Mesh3D,
+    Opening, OpeningKind, PassThroughEntity, PassThroughStore, Railing, ReportItem, ReportStatus,
+    Roof, RoofForm, Slab, Space, SpaceBoundarySide, SpaceWallBoundary, Stair, Storey, Swing,
+    Transform2, Val, ValueSource, Wall, WallJoin, WallRole,
 };
 use crate::placement::{extract_survey_offset, resolve_local_placement, sub3, Mat4};
 use crate::step::{is_ifc_root_entity, StepEntity, StepGraph, StepValue};
@@ -32,12 +36,23 @@ pub struct MappedIfc {
     pub meshes: BTreeMap<Uuid, Mesh3D>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MaterialLayerInfo {
+    total_thickness_m: f64,
+    /// Offset from reference line to layer-set centerline along wall local +Y (when AXIS2 usage exists).
+    center_offset_m: Option<f64>,
+}
+
 #[derive(Debug, Default)]
 struct PropertyIndex {
     /// `element_step_id -> pset_name_upper -> prop_name_upper -> StepValue`
     psets: HashMap<u64, HashMap<String, HashMap<String, StepValue>>>,
     /// `element_step_id -> qty_name_upper -> f64 (already in SI m / m^2 / m^3)`
     quantities: HashMap<u64, HashMap<String, f64>>,
+    /// `element_step_id -> type_step_id` (`IfcRelDefinesByType`)
+    element_types: HashMap<u64, u64>,
+    /// `element_step_id -> MaterialLayerInfo` (from `IfcRelAssociatesMaterial`)
+    material_layers: HashMap<u64, MaterialLayerInfo>,
     /// IDs of `IfcPropertySet`, `IfcElementQuantity`, and `IfcRelDefinesByProperties` consumed as architectural psets
     consumed_pset_ids: HashSet<u64>,
 }
@@ -54,6 +69,9 @@ impl PropertyIndex {
             let Some(type_id) = rel.arg(5).and_then(|v| v.as_ref()) else {
                 continue;
             };
+            for &obj_id in &related {
+                idx.element_types.insert(obj_id, type_id);
+            }
             let Some(type_ent) = graph.get(type_id) else {
                 continue;
             };
@@ -80,7 +98,48 @@ impl PropertyIndex {
             }
         }
 
+        // 3. Material layer sets via `IfcRelAssociatesMaterial` (type-level first, then instance-level)
+        let mut type_materials: HashMap<u64, MaterialLayerInfo> = HashMap::new();
+        for rel in graph.entities_of_type("IFCRELASSOCIATESMATERIAL") {
+            let Some(related) = rel.arg(4).and_then(|v| v.as_ref_list()) else {
+                continue;
+            };
+            let Some(mat_id) = rel.arg(5).and_then(|v| v.as_ref()) else {
+                continue;
+            };
+            let Some(info) = resolve_material_layer_info(graph, mat_id, units) else {
+                continue;
+            };
+            for obj_id in related {
+                if graph.get(obj_id).is_some_and(|e| {
+                    e.entity_type.ends_with("TYPE") || e.entity_type.ends_with("STYLE")
+                }) {
+                    type_materials.insert(obj_id, info);
+                } else {
+                    idx.material_layers.insert(obj_id, info);
+                }
+            }
+        }
+        // Inherit type-level material layer set for instances without an explicit override
+        for (&elem_id, &type_id) in &idx.element_types {
+            if let std::collections::hash_map::Entry::Vacant(e) = idx.material_layers.entry(elem_id)
+            {
+                if let Some(&info) = type_materials.get(&type_id) {
+                    e.insert(info);
+                }
+            }
+        }
+
         idx
+    }
+
+    fn get_material_layer_info(&self, elem_id: u64) -> Option<MaterialLayerInfo> {
+        self.material_layers.get(&elem_id).copied()
+    }
+
+    fn get_type_entity<'a>(&self, graph: &'a StepGraph, elem_id: u64) -> Option<&'a StepEntity> {
+        let tid = self.element_types.get(&elem_id)?;
+        graph.get(*tid)
     }
 
     fn ingest_definition(
@@ -335,7 +394,12 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         }
     }
 
-    // 1. Storeys (`IfcBuildingStorey`)
+    // 1. Storeys (`IfcBuildingStorey`) with deduplication/merge of near-identical datum storeys (<= 0.05 m)
+    let mut storey_elem_counts: HashMap<u64, usize> = HashMap::new();
+    for &spatial_id in contained_in.values() {
+        *storey_elem_counts.entry(spatial_id).or_insert(0) += 1;
+    }
+
     let mut raw_storeys: Vec<(&StepEntity, f64)> = graph
         .entities_of_type("IFCBUILDINGSTOREY")
         .map(|st| {
@@ -352,8 +416,21 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
 
     let mut storey_step_to_uuid: HashMap<u64, Uuid> = HashMap::new();
     let mut storey_elev_by_uuid: HashMap<Uuid, f64> = HashMap::new();
+    let mut storey_remap: HashMap<Uuid, Uuid> = HashMap::new();
 
-    if raw_storeys.is_empty() {
+    // Cluster consecutive storeys whose datum elevation differs by <= 0.05 m
+    let mut storey_clusters: Vec<Vec<(&StepEntity, f64)>> = Vec::new();
+    for item in raw_storeys {
+        if let Some(last_cluster) = storey_clusters.last_mut() {
+            if (item.1 - last_cluster[0].1).abs() <= 0.05 {
+                last_cluster.push(item);
+                continue;
+            }
+        }
+        storey_clusters.push(vec![item]);
+    }
+
+    if storey_clusters.is_empty() {
         // Synthesize a single default ground storey if an export omitted `IfcBuildingStorey`
         let sid = deterministic_uuid("synthetic-ground-storey");
         used_uuids.insert(sid);
@@ -372,7 +449,25 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         });
         storey_elev_by_uuid.insert(sid, 0.0);
     } else {
-        for (idx, &(st_ent, elev)) in raw_storeys.iter().enumerate() {
+        let cluster_elevs: Vec<f64> = storey_clusters.iter().map(|c| c[0].1).collect();
+        for (idx, cluster) in storey_clusters.iter().enumerate() {
+            // Pick canonical storey in cluster: prefer Hebrew/descriptive name, then most contained elements, then explicit elevation attribute
+            let &(st_ent, elev) = cluster
+                .iter()
+                .max_by_key(|(ent, _)| {
+                    let raw_name = ent.arg(2).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let long_name = ent.arg(7).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let has_he = raw_name
+                        .chars()
+                        .chain(long_name.chars())
+                        .any(|c| ('\u{0590}'..='\u{05FF}').contains(&c));
+                    let has_name = !raw_name.is_empty() || !long_name.is_empty();
+                    let elem_count = storey_elem_counts.get(&ent.id).copied().unwrap_or(0);
+                    let has_attr_elev = ent.arg(9).and_then(|v| v.as_f64()).is_some();
+                    (has_he, elem_count, has_name, has_attr_elev)
+                })
+                .unwrap();
+
             let (st_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, st_ent);
             let raw_name = st_ent.arg(2).and_then(|v| v.as_str()).unwrap_or("");
             let long_name = st_ent.arg(7).and_then(|v| v.as_str()).unwrap_or("");
@@ -381,12 +476,14 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             let (h_src, h_conf) = read_source_height_provenance(&prop_idx, st_ent.id)
                 .unwrap_or((ValueSource::Import, Confidence::High));
 
-            let explicit_qty_h = prop_idx
-                .get_quantity(st_ent.id, "GROSSHEIGHT")
-                .or_else(|| prop_idx.get_quantity(st_ent.id, "NETHEIGHT"));
-            let next_diff = raw_storeys
+            let explicit_qty_h = cluster.iter().find_map(|(ent, _)| {
+                prop_idx
+                    .get_quantity(ent.id, "GROSSHEIGHT")
+                    .or_else(|| prop_idx.get_quantity(ent.id, "NETHEIGHT"))
+            });
+            let next_diff = cluster_elevs
                 .get(idx + 1)
-                .map(|(_, next_e)| next_e - elev)
+                .map(|&next_e| next_e - elev)
                 .filter(|&d| d > 0.5);
 
             let (f2f_val, confirmed) = if let Some(qh) = explicit_qty_h {
@@ -413,8 +510,18 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                     .with_reason("Taken from storey placement Z")
             };
 
+            let mut refs = vec![EntityRefRecord::from_ifc(st_ent.id, ifc_guid)];
             storey_step_to_uuid.insert(st_ent.id, st_uuid);
             storey_elev_by_uuid.insert(st_uuid, elev);
+            for &(dup_ent, _) in cluster {
+                if dup_ent.id != st_ent.id {
+                    let (dup_uuid, dup_guid) = alloc_entity_uuid(&mut used_uuids, dup_ent);
+                    storey_step_to_uuid.insert(dup_ent.id, st_uuid);
+                    storey_remap.insert(dup_uuid, st_uuid);
+                    refs.push(EntityRefRecord::from_ifc(dup_ent.id, dup_guid));
+                }
+            }
+
             doc.building.storeys.push(Storey {
                 id: st_uuid,
                 name,
@@ -423,7 +530,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                 floor_to_floor: f2f_val,
                 plan_transform: Transform2::default(),
                 heights_confirmed: confirmed,
-                refs: vec![EntityRefRecord::from_ifc(st_ent.id, ifc_guid)],
+                refs,
             });
         }
     }
@@ -528,7 +635,8 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
     // 2. Walls (`IfcWall`, `IfcWallStandardCase`, `IfcWallElementedCase`)
     let mut wall_step_to_uuid: HashMap<u64, Uuid> = HashMap::new();
     let mut wall_step_to_index: HashMap<u64, usize> = HashMap::new();
-    let mut wall_raw_meshes: HashMap<Uuid, (Mesh3D, bool)> = HashMap::new();
+    let mut wall_raw_meshes: HashMap<Uuid, (Mesh3D, Option<f64>, Vec<HalfSpaceClip>, bool)> =
+        HashMap::new();
 
     for wall_ent in graph.entities.values().filter(|e| {
         matches!(
@@ -556,6 +664,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let (axis_curves, thickness_val) = derive_wall_axis_and_thickness(
             axis_sampled.as_ref(),
             extrusion_info.as_ref().map(|(p, _, _)| p),
+            &raw_mesh,
             bbox,
             &prop_idx,
             wall_ent.id,
@@ -564,6 +673,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let (src_h_src, src_h_conf) = read_source_height_provenance(&prop_idx, wall_ent.id)
             .unwrap_or((ValueSource::Import, Confidence::High));
 
+        let unclipped_ext_h = extrusion_info.as_ref().map(|(_, _, h)| *h);
         let height_val = if let Some((_, _, ext_h)) = extrusion_info {
             let actual_h = bbox
                 .map(|(mn, mx)| (mx[2] - mn[2]).max(ext_h.min(mx[2] - mn[2])))
@@ -609,7 +719,15 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .unwrap_or_else(|| format!("W{}", doc.building.walls.len() + 1));
 
         let has_boolean_clip = has_boolean_clipping(graph, wall_ent);
-        wall_raw_meshes.insert(wall_uuid, (raw_mesh, has_boolean_clip));
+        let bool_clips = if has_boolean_clip {
+            extract_boolean_clips(graph, wall_ent, &world_mat, &units)
+        } else {
+            Vec::new()
+        };
+        wall_raw_meshes.insert(
+            wall_uuid,
+            (raw_mesh, unclipped_ext_h, bool_clips, has_boolean_clip),
+        );
         wall_step_to_uuid.insert(wall_ent.id, wall_uuid);
         wall_step_to_index.insert(wall_ent.id, doc.building.walls.len());
 
@@ -671,7 +789,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
 
         let open_world_mat = element_world_mat(graph, open_ent, &units, rebase_vec);
         let open_mesh = extract_product_mesh(graph, open_ent, &open_world_mat, &units);
-        let open_bbox = open_mesh.bbox();
+        let open_ext_prof = extract_primary_extrusion(graph, open_ent, &open_world_mat, &units);
 
         let filler_ent = opening_to_filler
             .get(&open_ent.id)
@@ -702,31 +820,42 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let filler_mesh = filler_ent
             .map(|f| extract_product_mesh(graph, f, &filler_mat, &units))
             .unwrap_or_default();
+        let filler_ext_prof =
+            filler_ent.and_then(|f| extract_primary_extrusion(graph, f, &filler_mat, &units));
 
-        // Dimensions (`OverallHeight` = arg(8), `OverallWidth` = arg(9) on IfcDoor/IfcWindow)
-        let attr_height = filler_ent
-            .and_then(|f| f.arg(8))
-            .and_then(|v| v.as_f64())
-            .map(|h| h * units.length_to_m)
-            .filter(|&h| h > 0.01);
-        let attr_width = filler_ent
-            .and_then(|f| f.arg(9))
-            .and_then(|v| v.as_f64())
-            .map(|w| w * units.length_to_m)
-            .filter(|&w| w > 0.01);
+        // Read dimensions from instance attributes (`OverallHeight`, `OverallWidth`),
+        // `IfcRelDefinesByType` / `Pset_DoorCommon` / `Pset_WindowCommon`, and `IfcElementQuantity`
+        // BEFORE geometry fallback.
+        let (attr_width, attr_height) =
+            read_opening_dimensions(filler_ent, open_ent, &prop_idx, &units);
+
+        let geom_mesh = if !open_mesh.is_empty() {
+            Some(&open_mesh)
+        } else if !filler_mesh.is_empty() {
+            Some(&filler_mesh)
+        } else {
+            None
+        };
+        let geom_profile = open_ext_prof
+            .as_ref()
+            .map(|(p, _, _)| p.outer.as_slice())
+            .or_else(|| filler_ext_prof.as_ref().map(|(p, _, _)| p.outer.as_slice()));
+        let geom_z_range = open_ext_prof
+            .as_ref()
+            .map(|(_, z0, h)| (*z0, *h))
+            .or_else(|| filler_ext_prof.as_ref().map(|(_, z0, h)| (*z0, *h)));
 
         let (geom_offset, geom_width, geom_z_min, geom_height) = measure_opening_along_wall(
             &host_wall,
-            open_bbox.or_else(|| filler_mesh.bbox()),
+            geom_mesh,
+            geom_profile,
+            geom_z_range,
             open_world_mat.translation(),
             attr_width,
         );
 
-        let width_m = attr_width.unwrap_or(geom_width).max(0.1);
-        let height_m = attr_height.unwrap_or(geom_height).max(0.1);
-
-        let (src_h_src, src_h_conf) = read_source_height_provenance(&prop_idx, primary_ent.id)
-            .unwrap_or((ValueSource::Import, Confidence::High));
+        let width_m = attr_width.unwrap_or(geom_width).max(0.02);
+        let height_m = attr_height.unwrap_or(geom_height).max(0.02);
 
         let storey_elev = storey_elev_by_uuid
             .get(&host_wall.storey)
@@ -734,6 +863,23 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .unwrap_or(0.0);
         let wall_abs_base = storey_elev + host_wall.base.value;
         let sill_m = (geom_z_min - wall_abs_base).max(0.0);
+
+        // Always cut the void out of the host wall's 3D mesh
+        wall_cutouts.entry(host_wall.id).or_default().push((
+            geom_offset,
+            width_m,
+            sill_m,
+            height_m,
+        ));
+
+        // Filter tiny MEP pipe / HVAC sleeves without an `IfcDoor`/`IfcWindow` filler:
+        // they cut visual voids in the 3D wall mesh without becoming regulated Opening entities.
+        if filler_ent.is_none() && is_mep_sleeve_opening(open_ent, width_m, height_m) {
+            continue;
+        }
+
+        let (src_h_src, src_h_conf) = read_source_height_provenance(&prop_idx, primary_ent.id)
+            .unwrap_or((ValueSource::Import, Confidence::High));
 
         // CRITICAL: `clear_width` is populated ONLY when explicit evidence
         // exists in `Pset_DoorCommon.ClearWidth` (or `Qto_DoorBaseQuantities.ClearWidth`),
@@ -764,13 +910,6 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                 open_ent.global_id().map(ToOwned::to_owned),
             ));
         }
-
-        wall_cutouts.entry(host_wall.id).or_default().push((
-            geom_offset,
-            width_m,
-            sill_m,
-            height_m,
-        ));
 
         // Mesh for door/window leaf & frame
         let final_filler_mesh = if !filler_mesh.is_empty() {
@@ -833,18 +972,23 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             } else {
                 OpeningKind::Window
             };
-            let attr_h = dw_ent
-                .arg(8)
-                .and_then(|v| v.as_f64())
-                .map(|h| h * units.length_to_m)
-                .unwrap_or(if kind == OpeningKind::Door { 2.1 } else { 1.2 });
-            let attr_w = dw_ent
-                .arg(9)
-                .and_then(|v| v.as_f64())
-                .map(|w| w * units.length_to_m)
-                .unwrap_or(0.9);
-            let (offset, _, z_min, _) =
-                measure_opening_along_wall(&host_wall, dw_mesh.bbox(), dw_pos, Some(attr_w));
+            let (attr_w_opt, attr_h_opt) =
+                read_opening_dimensions(Some(dw_ent), dw_ent, &prop_idx, &units);
+            let attr_h = attr_h_opt.unwrap_or(if kind == OpeningKind::Door { 2.1 } else { 1.2 });
+            let attr_w = attr_w_opt.unwrap_or(0.9);
+            let dw_ext_prof = extract_primary_extrusion(graph, dw_ent, &world_mat, &units);
+            let (offset, _, z_min, _) = measure_opening_along_wall(
+                &host_wall,
+                if dw_mesh.is_empty() {
+                    None
+                } else {
+                    Some(&dw_mesh)
+                },
+                dw_ext_prof.as_ref().map(|(p, _, _)| p.outer.as_slice()),
+                dw_ext_prof.as_ref().map(|(_, z0, h)| (*z0, *h)),
+                dw_pos,
+                Some(attr_w),
+            );
             let storey_elev = storey_elev_by_uuid
                 .get(&host_wall.storey)
                 .copied()
@@ -903,7 +1047,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         }
     }
 
-    // Finalize wall meshes (cutting hosted openings out cleanly!)
+    // Finalize wall meshes (cutting hosted openings out cleanly AND applying half-space boolean clips!)
     for wall in &doc.building.walls {
         let cutouts = wall_cutouts.get(&wall.id).cloned().unwrap_or_default();
         let storey_elev = storey_elev_by_uuid
@@ -911,9 +1055,36 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .copied()
             .unwrap_or(0.0);
         let abs_base = storey_elev + wall.base.value;
-        let (raw_mesh, has_clip) = wall_raw_meshes.remove(&wall.id).unwrap_or_default();
+        let (raw_mesh, unclipped_ext_h, bool_clips, has_clip) =
+            wall_raw_meshes.remove(&wall.id).unwrap_or_default();
 
-        let wall_mesh = if !cutouts.is_empty() && !has_clip {
+        let wall_mesh = if !cutouts.is_empty() && !bool_clips.is_empty() {
+            // Punch openings into the FULL unclipped height first, then apply every half-space
+            // boolean clipping plane so gable walls keep BOTH angled roof cut AND door/window voids!
+            let base_h = unclipped_ext_h
+                .unwrap_or(wall.height.value)
+                .max(wall.height.value);
+            let mut m = build_wall_mesh_with_openings(
+                &wall.axis,
+                wall.thickness.value,
+                abs_base,
+                base_h,
+                &cutouts,
+            );
+            for clip in &bool_clips {
+                m = clip_mesh_by_halfspace(
+                    &m,
+                    clip.plane_origin,
+                    clip.keep_normal,
+                    clip.polygonal_bound.as_ref(),
+                );
+            }
+            if m.is_empty() {
+                raw_mesh
+            } else {
+                m
+            }
+        } else if !cutouts.is_empty() && !has_clip {
             build_wall_mesh_with_openings(
                 &wall.axis,
                 wall.thickness.value,
@@ -976,6 +1147,16 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let ext_info = extract_primary_extrusion(graph, slab_ent, &world_mat, &units);
         let (outline, mut holes, thickness_m) = if let Some((prof, _, depth)) = ext_info {
             (prof.outer_curves, prof.hole_curves, depth)
+        } else if let Some((outer_pts, hole_rings)) = extract_horizontal_footprint_with_holes(&mesh)
+        {
+            let thick = bbox
+                .map(|(mn, mx)| (mx[2] - mn[2]).max(0.05))
+                .unwrap_or(0.2);
+            (
+                polygon_to_curves(&outer_pts),
+                hole_rings.iter().map(|h| polygon_to_curves(h)).collect(),
+                thick,
+            )
         } else if let Some((mn, mx)) = bbox {
             let rect = vec![
                 [mn[0], mn[1]],
@@ -1091,6 +1272,11 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             extract_primary_extrusion(graph, roof_ent, &world_mat, &units)
         {
             (prof.outer_curves, depth)
+        } else if let Some((outer_pts, _)) = extract_horizontal_footprint_with_holes(&roof_mesh) {
+            let thick = bbox
+                .map(|(mn, mx)| (mx[2] - mn[2]).clamp(0.15, 0.4))
+                .unwrap_or(0.25);
+            (polygon_to_curves(&outer_pts), thick)
         } else if let Some((mn, mx)) = bbox {
             let rect = vec![
                 [mn[0], mn[1]],
@@ -1178,22 +1364,20 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .map(|s| s.id);
 
         if flights.is_empty() {
-            let w = bbox
-                .map(|(mn, mx)| (mx[0] - mn[0]).min(mx[1] - mn[1]).max(1.0))
-                .unwrap_or(1.1);
             let total_h = (z_max - z_min).max(2.7);
             let risers = (total_h / 0.17).round().max(1.0) as u32;
+            let (start, end, w) = compute_oriented_flight_geometry(
+                &world_mat,
+                &stair_mesh,
+                risers,
+                risers.saturating_sub(1).max(1),
+                riser_h_opt,
+                tread_l_opt,
+                width_opt,
+            );
             flights.push(Flight {
-                start: [
-                    world_mat.translation()[0],
-                    world_mat.translation()[1],
-                    z_min,
-                ],
-                end: [
-                    world_mat.translation()[0],
-                    world_mat.translation()[1] + (risers as f64) * 0.28,
-                    z_max,
-                ],
+                start,
+                end,
                 riser_count: risers,
                 tread_count: risers.saturating_sub(1).max(1),
                 width: w,
@@ -1295,10 +1479,45 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .map(|h| h * units.length_to_m)
             .or_else(|| bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(0.9)))
             .unwrap_or(1.05);
-        let path = if let Some((mn, mx)) = bbox {
-            vec![[mn[0], mn[1], z_min], [mx[0], mx[1], z_min]]
+        let path = if let Some(axis_curve) =
+            extract_product_path_curves(graph, rail_ent, &world_mat, &units)
+        {
+            axis_curve
+                .points
+                .into_iter()
+                .map(|p| [p[0], p[1], z_min])
+                .collect()
+        } else if let Some((prof, _, _)) =
+            extract_primary_extrusion(graph, rail_ent, &world_mat, &units)
+        {
+            if let Some((curves, _)) = derive_principal_axis_from_profile(&prof) {
+                let mut pts = Vec::new();
+                for c in &curves {
+                    if pts.is_empty() {
+                        let s = c.start_point();
+                        pts.push([s[0], s[1], z_min]);
+                    }
+                    let e = c.end_point();
+                    pts.push([e[0], e[1], z_min]);
+                }
+                pts
+            } else {
+                derive_principal_line_from_mesh(&mesh, z_min).unwrap_or_else(|| {
+                    vec![
+                        t,
+                        [
+                            t[0] + world_mat.x_axis()[0],
+                            t[1] + world_mat.x_axis()[1],
+                            t[2],
+                        ],
+                    ]
+                })
+            }
+        } else if let Some(line) = derive_principal_line_from_mesh(&mesh, z_min) {
+            line
         } else {
-            vec![t, [t[0] + 1.0, t[1], t[2]]]
+            let x_ax = world_mat.x_axis();
+            vec![t, [t[0] + x_ax[0], t[1] + x_ax[1], t[2]]]
         };
         let label = rail_ent
             .arg(2)
@@ -1353,6 +1572,11 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
                 .unwrap_or((ValueSource::Import, Confidence::High));
             (clean_ring_2d(&prof.outer), Val::new(depth, h_src, h_conf))
+        } else if let Some((outer_pts, _)) = extract_horizontal_footprint_with_holes(&sp_mesh) {
+            let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
+                .unwrap_or((ValueSource::Import, Confidence::Medium));
+            let h = bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(2.5)).unwrap_or(2.7);
+            (clean_ring_2d(&outer_pts), Val::new(h, h_src, h_conf))
         } else if let Some((mn, mx)) = bbox {
             let poly = vec![
                 [mn[0], mn[1]],
@@ -1456,7 +1680,83 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         });
     }
 
-    // 9. `IfcBuildingElementProxy` -> `CanonicalDocument.shapes` (`FreeShape`) so exported generic shapes
+    // 9. Fixtures: furnishing, sanitary terminals, transport (elevators), columns & beams
+    for fix_ent in graph.entities.values().filter(|e| {
+        matches!(
+            e.entity_type.as_str(),
+            "IFCFURNISHINGELEMENT"
+                | "IFCFURNITURE"
+                | "IFCSANITARYTERMINAL"
+                | "IFCSYSTEMFURNITUREELEMENT"
+                | "IFCDISCRETEACCESSORY"
+                | "IFCTRANSPORTELEMENT"
+                | "IFCCOLUMN"
+                | "IFCCOLUMNSTANDARDCASE"
+                | "IFCBEAM"
+                | "IFCBEAMSTANDARDCASE"
+        )
+    }) {
+        architectural_step_ids.insert(fix_ent.id);
+        let (fix_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, fix_ent);
+        let world_mat = element_world_mat(graph, fix_ent, &units, rebase_vec);
+        let mesh = extract_product_mesh(graph, fix_ent, &world_mat, &units);
+        let bbox = mesh.bbox();
+        let t = world_mat.translation();
+        let z_min = bbox.map(|(mn, _)| mn[2]).unwrap_or(t[2]);
+        let storey_uuid = resolve_element_storey(fix_ent.id, z_min);
+
+        let (center, width, depth, height, rotation_rad) =
+            compute_oriented_fixture_box(&world_mat, &mesh);
+
+        let type_ent = prop_idx.get_type_entity(graph, fix_ent.id);
+        let kind = classify_fixture_kind(fix_ent, type_ent, width, depth, height);
+
+        let label = fix_ent
+            .arg(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{kind}_{}", fix_ent.id));
+
+        if !mesh.is_empty() {
+            meshes.insert(fix_uuid, mesh);
+        }
+
+        let lock = if matches!(
+            fix_ent.entity_type.as_str(),
+            "IFCCOLUMN" | "IFCCOLUMNSTANDARDCASE" | "IFCBEAM" | "IFCBEAMSTANDARDCASE"
+        ) {
+            Some(Lock {
+                why: LockReason::LoadBearing,
+                source: ValueSource::Import,
+                unlocked: None,
+            })
+        } else if kind == "elevator" {
+            Some(Lock {
+                why: LockReason::Shaft,
+                source: ValueSource::Import,
+                unlocked: None,
+            })
+        } else {
+            None
+        };
+
+        doc.building.fixtures.push(Fixture {
+            id: fix_uuid,
+            label,
+            storey: storey_uuid,
+            kind,
+            center,
+            width,
+            depth,
+            height,
+            rotation_rad,
+            refs: vec![EntityRefRecord::from_ifc(fix_ent.id, ifc_guid)],
+            lock,
+        });
+    }
+
+    // 10. `IfcBuildingElementProxy` -> `CanonicalDocument.shapes` (`FreeShape`) so exported generic shapes
     // (common in 3D surface-modeller IFC exports) are visible in 3D and round-trip cleanly!
     for proxy_ent in graph.entities_of_type("IFCBUILDINGELEMENTPROXY") {
         architectural_step_ids.insert(proxy_ent.id);
@@ -1580,6 +1880,9 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         entities: passthrough_entities,
     };
     doc.set_passthrough(&pt_store);
+
+    // Final guarantee: remap any merged/orphaned `storey_id` across every entity collection
+    normalize_storey_references(&mut doc, &storey_remap);
 
     MappedIfc {
         document: doc,
@@ -1779,75 +2082,83 @@ fn lock_for_wall_role(role: WallRole, source: ValueSource) -> Option<Lock> {
 }
 
 fn derive_wall_axis_and_thickness(
-    axis_opt: Option<&crate::geometry::SampledCurve2D>,
-    profile_opt: Option<&crate::geometry::Profile2D>,
+    axis_opt: Option<&SampledCurve2D>,
+    profile_opt: Option<&Profile2D>,
+    raw_mesh: &Mesh3D,
     bbox: Option<([f64; 3], [f64; 3])>,
     prop_idx: &PropertyIndex,
     wall_id: u64,
 ) -> (Vec<Curve2>, Val<f64>) {
-    let qto_width = prop_idx.get_quantity(wall_id, "WIDTH");
+    let mat_info = prop_idx.get_material_layer_info(wall_id);
+    let qto_width = prop_idx
+        .get_quantity(wall_id, "WIDTH")
+        .filter(|&w| w > 0.01);
 
-    // Estimate thickness from 2D footprint profile if available
-    let prof_axis_and_thick = profile_opt.and_then(|prof| {
-        if prof.outer.len() < 3 {
-            return None;
-        }
-        // Principal edge of footprint polygon (longest edge = wall direction; perpendicular span = thickness)
-        let mut best_dir = [1.0, 0.0];
-        let mut best_len = 0.0;
-        for i in 0..prof.outer.len() {
-            let a = prof.outer[i];
-            let b = prof.outer[(i + 1) % prof.outer.len()];
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let l = dx.hypot(dy);
-            if l > best_len {
-                best_len = l;
-                best_dir = [dx / l, dy / l];
-            }
-        }
-        if best_len < 1e-5 {
-            return None;
-        }
-        let perp = [-best_dir[1], best_dir[0]];
-        let origin = prof.outer[0];
-        let mut min_u = f64::INFINITY;
-        let mut max_u = f64::NEG_INFINITY;
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        for &p in &prof.outer {
-            let rel = [p[0] - origin[0], p[1] - origin[1]];
-            let u = rel[0] * best_dir[0] + rel[1] * best_dir[1];
-            let v = rel[0] * perp[0] + rel[1] * perp[1];
-            min_u = min_u.min(u);
-            max_u = max_u.max(u);
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
-        let mid_v = 0.5 * (min_v + max_v);
-        let start = [
-            origin[0] + best_dir[0] * min_u + perp[0] * mid_v,
-            origin[1] + best_dir[1] * min_u + perp[1] * mid_v,
-        ];
-        let end = [
-            origin[0] + best_dir[0] * max_u + perp[0] * mid_v,
-            origin[1] + best_dir[1] * max_u + perp[1] * mid_v,
-        ];
-        let thick = (max_v - min_v).max(0.05);
-        Some((vec![Curve2::Line { start, end }], thick))
-    });
+    let prof_axis_and_thick = profile_opt.and_then(derive_principal_axis_from_profile);
+    let face_axis_and_thick = if axis_opt.is_none() && prof_axis_and_thick.is_none() {
+        derive_wall_axis_from_vertical_faces(raw_mesh)
+    } else {
+        None
+    };
+
+    // Thickness precedence:
+    // 1. `IfcMaterialLayerSetUsage` / `IfcMaterialLayerSet` total layer thickness
+    // 2. `Qto_WallBaseQuantities.Width`
+    // 3. Analytical profile perpendicular span
+    // 4. Vertical planar face pair distance (B-Rep / face set)
+    let explicit_thick = mat_info
+        .map(|m| (m.total_thickness_m, "IfcMaterialLayerSet total thickness"))
+        .or_else(|| qto_width.map(|w| (w, "Qto_WallBaseQuantities.Width")));
 
     if let Some(ax) = axis_opt {
         if !ax.curves.is_empty() {
-            let t = qto_width
-                .or_else(|| prof_axis_and_thick.as_ref().map(|(_, th)| *th))
-                .unwrap_or(0.20);
-            return (ax.curves.clone(), Val::imported(t));
+            let (thick, reason) = explicit_thick
+                .or_else(|| {
+                    prof_axis_and_thick
+                        .as_ref()
+                        .map(|(_, th)| (*th, "Derived from extrusion profile"))
+                })
+                .or_else(|| {
+                    derive_wall_axis_from_vertical_faces(raw_mesh)
+                        .map(|(_, th)| (th, "Derived from vertical planar face pair"))
+                })
+                .unwrap_or((0.20, "Default thickness (no wall width metadata)"));
+
+            let mut curves = ax.curves.clone();
+            // If `IfcMaterialLayerSetUsage` defines an AXIS2 offset from the reference line,
+            // shift the axis to the layer-set centerline only if it stays inside the wall mesh bbox.
+            if let Some(shift) = mat_info.and_then(|m| m.center_offset_m) {
+                if shift.abs() > 1e-4 && shift.abs() <= thick + 0.05 {
+                    let shifted = shift_curves_normal(&curves, shift);
+                    if curves_within_bbox(&shifted, bbox) {
+                        curves = shifted;
+                    }
+                }
+            }
+
+            let val = if mat_info.is_none()
+                && qto_width.is_none()
+                && prof_axis_and_thick.is_none()
+                && raw_mesh.is_empty()
+            {
+                Val::defaulted(thick, reason)
+            } else {
+                Val::imported(thick).with_reason(reason)
+            };
+            return (curves, val);
         }
     }
 
-    if let Some((curves, thick)) = prof_axis_and_thick {
-        return (curves, Val::imported(qto_width.unwrap_or(thick)));
+    if let Some((curves, prof_thick)) = prof_axis_and_thick {
+        let (t, reason) =
+            explicit_thick.unwrap_or((prof_thick, "Derived from analytical extrusion profile"));
+        return (curves, Val::imported(t).with_reason(reason));
+    }
+
+    if let Some((curves, face_thick)) = face_axis_and_thick {
+        let (t, reason) =
+            explicit_thick.unwrap_or((face_thick, "Derived from vertical planar face pair"));
+        return (curves, Val::imported(t).with_reason(reason));
     }
 
     if let Some((mn, mx)) = bbox {
@@ -1855,32 +2166,161 @@ fn derive_wall_axis_and_thickness(
         let dy = mx[1] - mn[1];
         if dx >= dy {
             let mid_y = 0.5 * (mn[1] + mx[1]);
+            let (t, reason) = explicit_thick.unwrap_or((dy.max(0.10), "Derived from bounding box"));
             return (
                 vec![Curve2::Line {
                     start: [mn[0], mid_y],
                     end: [mx[0], mid_y],
                 }],
-                Val::imported(qto_width.unwrap_or_else(|| dy.max(0.10))),
+                Val::imported(t).with_reason(reason),
             );
         } else {
             let mid_x = 0.5 * (mn[0] + mx[0]);
+            let (t, reason) = explicit_thick.unwrap_or((dx.max(0.10), "Derived from bounding box"));
             return (
                 vec![Curve2::Line {
                     start: [mid_x, mn[1]],
                     end: [mid_x, mx[1]],
                 }],
-                Val::imported(qto_width.unwrap_or_else(|| dx.max(0.10))),
+                Val::imported(t).with_reason(reason),
             );
         }
     }
 
+    let (t, val) = match explicit_thick {
+        Some((th, reason)) => (th, Val::imported(th).with_reason(reason)),
+        None => (0.20, Val::defaulted(0.20, "Wall lacks footprint geometry")),
+    };
+    let _ = t;
     (
         vec![Curve2::Line {
             start: [0.0, 0.0],
             end: [1.0, 0.0],
         }],
-        Val::defaulted(0.20, "Wall lacks footprint geometry"),
+        val,
     )
+}
+
+fn shift_curves_normal(curves: &[Curve2], shift: f64) -> Vec<Curve2> {
+    curves
+        .iter()
+        .map(|c| match c {
+            Curve2::Line { start, end } => {
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let len = dx.hypot(dy).max(1e-9);
+                let nx = -dy / len;
+                let ny = dx / len;
+                Curve2::Line {
+                    start: [start[0] + nx * shift, start[1] + ny * shift],
+                    end: [end[0] + nx * shift, end[1] + ny * shift],
+                }
+            }
+            Curve2::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                end_angle_rad,
+                ccw,
+            } => Curve2::Arc {
+                center: *center,
+                radius: (radius + shift).max(0.01),
+                start_angle_rad: *start_angle_rad,
+                end_angle_rad: *end_angle_rad,
+                ccw: *ccw,
+            },
+        })
+        .collect()
+}
+
+fn curves_within_bbox(curves: &[Curve2], bbox: Option<([f64; 3], [f64; 3])>) -> bool {
+    let Some((mn, mx)) = bbox else {
+        return true;
+    };
+    let pad = 0.05;
+    curves.iter().all(|c| {
+        let s = c.start_point();
+        let e = c.end_point();
+        s[0] >= mn[0] - pad
+            && s[0] <= mx[0] + pad
+            && s[1] >= mn[1] - pad
+            && s[1] <= mx[1] + pad
+            && e[0] >= mn[0] - pad
+            && e[0] <= mx[0] + pad
+            && e[1] >= mn[1] - pad
+            && e[1] <= mx[1] + pad
+    })
+}
+
+fn resolve_material_layer_info(
+    graph: &StepGraph,
+    mat_id: u64,
+    units: &UnitContext,
+) -> Option<MaterialLayerInfo> {
+    let ent = graph.get(mat_id)?;
+    match ent.entity_type.as_str() {
+        "IFCMATERIALLAYERSETUSAGE" => {
+            // Args: ForLayerSet(0), LayerSetDirection(1), DirectionSense(2), OffsetFromReferenceLine(3)
+            let ls_id = ent.arg(0)?.as_ref()?;
+            let total = sum_material_layer_set_thickness(graph, ls_id, units)?;
+            let layer_dir = ent.arg(1).and_then(|v| v.as_enum()).unwrap_or("");
+            let sense = ent.arg(2).and_then(|v| v.as_enum()).unwrap_or("POSITIVE");
+            let offset_ref = ent
+                .arg(3)
+                .and_then(|v| v.as_f64())
+                .map(|o| o * units.length_to_m);
+            let center_offset_m = if layer_dir == "AXIS2" {
+                offset_ref.map(|off| {
+                    if sense == "NEGATIVE" {
+                        off - 0.5 * total
+                    } else {
+                        off + 0.5 * total
+                    }
+                })
+            } else {
+                None
+            };
+            Some(MaterialLayerInfo {
+                total_thickness_m: total,
+                center_offset_m,
+            })
+        }
+        "IFCMATERIALLAYERSET" => {
+            let total = sum_material_layer_set_thickness(graph, mat_id, units)?;
+            Some(MaterialLayerInfo {
+                total_thickness_m: total,
+                center_offset_m: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn sum_material_layer_set_thickness(
+    graph: &StepGraph,
+    ls_id: u64,
+    units: &UnitContext,
+) -> Option<f64> {
+    let ent = graph.get(ls_id)?;
+    if ent.entity_type != "IFCMATERIALLAYERSET" {
+        return None;
+    }
+    let layer_ids = ent.arg(0)?.as_ref_list()?;
+    let mut sum = 0.0_f64;
+    for lid in layer_ids {
+        if let Some(layer) = graph.get(lid) {
+            if let Some(th) = layer.arg(1).and_then(|v| v.as_f64()) {
+                if th > 0.0 {
+                    sum += th * units.length_to_m;
+                }
+            }
+        }
+    }
+    if sum > 0.01 {
+        Some(sum)
+    } else {
+        None
+    }
 }
 
 fn has_boolean_clipping(graph: &StepGraph, product: &StepEntity) -> bool {
@@ -2053,9 +2493,119 @@ fn extract_door_swing(
     }
 }
 
+/// Read opening `(width_m, height_m)` from instance attributes, type/instance property sets
+/// (`Pset_DoorCommon`/`Pset_WindowCommon`), and `IfcElementQuantity` BEFORE geometry fallback.
+fn read_opening_dimensions(
+    filler_ent: Option<&StepEntity>,
+    open_ent: &StepEntity,
+    prop_idx: &PropertyIndex,
+    units: &UnitContext,
+) -> (Option<f64>, Option<f64>) {
+    let mut width: Option<f64> = None;
+    let mut height: Option<f64> = None;
+
+    if let Some(f) = filler_ent {
+        // 1. Instance attributes (`OverallHeight` = arg(8), `OverallWidth` = arg(9))
+        height = f
+            .arg(8)
+            .and_then(|v| v.as_f64())
+            .map(|h| h * units.length_to_m)
+            .filter(|&h| h > 0.01);
+        width = f
+            .arg(9)
+            .and_then(|v| v.as_f64())
+            .map(|w| w * units.length_to_m)
+            .filter(|&w| w > 0.01);
+
+        // 2. Type/instance property sets (`Pset_DoorCommon` / `Pset_WindowCommon` — includes `IfcRelDefinesByType`)
+        for pset in ["Pset_DoorCommon", "Pset_WindowCommon"] {
+            if width.is_none() {
+                width = prop_idx
+                    .get_prop(f.id, pset, "OverallWidth")
+                    .or_else(|| prop_idx.get_prop(f.id, pset, "Width"))
+                    .and_then(|v| v.as_f64())
+                    .map(|w| w * units.length_to_m)
+                    .filter(|&w| w > 0.01);
+            }
+            if height.is_none() {
+                height = prop_idx
+                    .get_prop(f.id, pset, "OverallHeight")
+                    .or_else(|| prop_idx.get_prop(f.id, pset, "Height"))
+                    .and_then(|v| v.as_f64())
+                    .map(|h| h * units.length_to_m)
+                    .filter(|&h| h > 0.01);
+            }
+        }
+
+        // 3. `IfcElementQuantity` on filler
+        if width.is_none() {
+            width = prop_idx
+                .get_quantity(f.id, "OVERALLWIDTH")
+                .or_else(|| prop_idx.get_quantity(f.id, "WIDTH"))
+                .filter(|&w| w > 0.01);
+        }
+        if height.is_none() {
+            height = prop_idx
+                .get_quantity(f.id, "OVERALLHEIGHT")
+                .or_else(|| prop_idx.get_quantity(f.id, "HEIGHT"))
+                .filter(|&h| h > 0.01);
+        }
+    }
+
+    // 4. `IfcElementQuantity` / property sets on the `IfcOpeningElement` itself
+    if width.is_none() {
+        width = prop_idx
+            .get_quantity(open_ent.id, "WIDTH")
+            .or_else(|| prop_idx.get_quantity(open_ent.id, "OVERALLWIDTH"))
+            .filter(|&w| w > 0.01);
+    }
+    if height.is_none() {
+        height = prop_idx
+            .get_quantity(open_ent.id, "HEIGHT")
+            .or_else(|| prop_idx.get_quantity(open_ent.id, "OVERALLHEIGHT"))
+            .filter(|&h| h > 0.01);
+    }
+
+    (width, height)
+}
+
+fn is_mep_sleeve_opening(open_ent: &StepEntity, width_m: f64, height_m: f64) -> bool {
+    if width_m < 0.35 && height_m < 0.35 {
+        return true;
+    }
+    let text = format!(
+        "{} {} {} {}",
+        open_ent.arg(2).and_then(|v| v.as_str()).unwrap_or(""),
+        open_ent.arg(3).and_then(|v| v.as_str()).unwrap_or(""),
+        open_ent.arg(4).and_then(|v| v.as_str()).unwrap_or(""),
+        open_ent.arg(8).and_then(|v| v.as_enum()).unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let sleeve_keywords = [
+        "sleeve",
+        "penetration",
+        "pipe",
+        "duct",
+        "hvac",
+        "conduit",
+        "cable",
+        "plumbing",
+        "שרוול",
+        "צנרת",
+        "צינור",
+        "מיזוג",
+    ];
+    sleeve_keywords.iter().any(|kw| text.contains(kw)) && width_m < 0.8 && height_m < 0.8
+}
+
+/// Measure an opening's offset, width, base Z, and height by projecting actual mesh vertices
+/// (or extrusion profile corners) onto the host wall's true `(ux, uy)` tangent and `(-uy, ux)`
+/// normal vectors — never projecting a world-axis-aligned `[mn, mx]` box!
 fn measure_opening_along_wall(
     wall: &Wall,
-    bbox: Option<([f64; 3], [f64; 3])>,
+    mesh: Option<&Mesh3D>,
+    profile_corners: Option<&[[f64; 2]]>,
+    profile_z_range: Option<(f64, f64)>,
     fallback_origin: [f64; 3],
     attr_width: Option<f64>,
 ) -> (f64, f64, f64, f64) {
@@ -2069,27 +2619,64 @@ fn measure_opening_along_wall(
     let wlen = dx.hypot(dy).max(1e-6);
     let ux = dx / wlen;
     let uy = dy / wlen;
+    let nx = -uy;
+    let ny = ux;
 
-    if let Some((mn, mx)) = bbox {
-        let corners = [
-            [mn[0], mn[1]],
-            [mx[0], mn[1]],
-            [mx[0], mx[1]],
-            [mn[0], mx[1]],
-        ];
-        let mut s_min = f64::INFINITY;
-        let mut s_max = f64::NEG_INFINITY;
-        for c in &corners {
-            let s = (c[0] - ws[0]) * ux + (c[1] - ws[1]) * uy;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    let mut n_min = f64::INFINITY;
+    let mut n_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+
+    if let Some(m) = mesh {
+        for &p in &m.positions {
+            let rx = p[0] - ws[0];
+            let ry = p[1] - ws[1];
+            let s = rx * ux + ry * uy;
+            let n = rx * nx + ry * ny;
             s_min = s_min.min(s);
             s_max = s_max.max(s);
+            n_min = n_min.min(n);
+            n_max = n_max.max(n);
+            z_min = z_min.min(p[2]);
+            z_max = z_max.max(p[2]);
         }
-        let geom_w = (s_max - s_min).max(0.05);
+    } else if let Some(corners) = profile_corners {
+        for &p in corners {
+            let rx = p[0] - ws[0];
+            let ry = p[1] - ws[1];
+            let s = rx * ux + ry * uy;
+            let n = rx * nx + ry * ny;
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+            n_min = n_min.min(n);
+            n_max = n_max.max(n);
+        }
+        if let Some((z0, h)) = profile_z_range {
+            z_min = z0;
+            z_max = z0 + h;
+        }
+    }
+
+    let _ = (n_min, n_max); // normal span kept available for projection verification
+
+    if s_min.is_finite() && s_max.is_finite() {
+        let geom_w = (s_max - s_min).max(0.02);
         let w = attr_width.unwrap_or(geom_w);
-        let offset = s_min.max(0.0);
-        let z_min = mn[2];
-        let h = (mx[2] - mn[2]).max(0.1);
-        (offset, w, z_min, h)
+        let center_s = 0.5 * (s_min + s_max);
+        let offset = (center_s - 0.5 * w).max(0.0);
+        let z0 = if z_min.is_finite() {
+            z_min
+        } else {
+            fallback_origin[2]
+        };
+        let h = if z_min.is_finite() && z_max.is_finite() {
+            (z_max - z_min).max(0.05)
+        } else {
+            2.1
+        };
+        (offset, w, z0, h)
     } else {
         let s_proj =
             ((fallback_origin[0] - ws[0]) * ux + (fallback_origin[1] - ws[1]) * uy).max(0.0);
@@ -2149,6 +2736,137 @@ fn synthesize_opening_leaf_mesh(
     )
 }
 
+fn compute_oriented_flight_geometry(
+    world_mat: &Mat4,
+    mesh: &Mesh3D,
+    risers: u32,
+    treads: u32,
+    riser_h: Option<f64>,
+    tread_l: Option<f64>,
+    attr_width: Option<f64>,
+) -> ([f64; 3], [f64; 3], f64) {
+    let t = world_mat.translation();
+    let x_raw = world_mat.x_axis();
+    let xl = x_raw[0].hypot(x_raw[1]);
+    let ux = if xl > 1e-6 {
+        [x_raw[0] / xl, x_raw[1] / xl]
+    } else {
+        [1.0, 0.0]
+    };
+    let y_raw = world_mat.y_axis();
+    let yl = y_raw[0].hypot(y_raw[1]);
+    let uy = if yl > 1e-6 {
+        [y_raw[0] / yl, y_raw[1] / yl]
+    } else {
+        [-ux[1], ux[0]]
+    };
+
+    if mesh.positions.is_empty() {
+        let rh = riser_h.unwrap_or(0.17);
+        let tl = tread_l.unwrap_or(0.28);
+        let run = (treads as f64) * tl;
+        let rise = (risers as f64) * rh;
+        return (
+            t,
+            [t[0] + ux[0] * run, t[1] + ux[1] * run, t[2] + rise],
+            attr_width.unwrap_or(1.1),
+        );
+    }
+
+    let project_axis = |dir: [f64; 2]| -> (f64, f64, f64, f64) {
+        let perp = [-dir[1], dir[0]];
+        let mut mn_u = f64::INFINITY;
+        let mut mx_u = f64::NEG_INFINITY;
+        let mut mn_v = f64::INFINITY;
+        let mut mx_v = f64::NEG_INFINITY;
+        for p in &mesh.positions {
+            let rx = p[0] - t[0];
+            let ry = p[1] - t[1];
+            let u = rx * dir[0] + ry * dir[1];
+            let v = rx * perp[0] + ry * perp[1];
+            mn_u = mn_u.min(u);
+            mx_u = mx_u.max(u);
+            mn_v = mn_v.min(v);
+            mx_v = mx_v.max(v);
+        }
+        (mn_u, mx_u, mn_v, mx_v)
+    };
+
+    let (x0, x1, xv0, xv1) = project_axis(ux);
+    let (y0, y1, yv0, yv1) = project_axis(uy);
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+
+    // Pick flight run direction from local X/Y axes:
+    // - If `expected_run = treads * tread_l` is known, choose the axis closest to it.
+    // - Otherwise prefer local +X (IFC convention) unless local Y is clearly longer.
+    let expected_run = tread_l.map(|tl| (treads as f64) * tl);
+    let use_y = if let Some(exp) = expected_run {
+        (span_y - exp).abs() + 0.05 < (span_x - exp).abs()
+    } else {
+        span_y > span_x + 0.05
+    };
+
+    let (mut dir, mn_u, mx_u, mn_v, mx_v) = if use_y {
+        (uy, y0, y1, yv0, yv1)
+    } else {
+        (ux, x0, x1, xv0, xv1)
+    };
+
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let u_len = (mx_u - mn_u).max(1e-6);
+    let mut z_lo_sum = 0.0;
+    let mut z_lo_cnt = 0usize;
+    let mut z_hi_sum = 0.0;
+    let mut z_hi_cnt = 0usize;
+    for p in &mesh.positions {
+        z_min = z_min.min(p[2]);
+        z_max = z_max.max(p[2]);
+        let u = (p[0] - t[0]) * dir[0] + (p[1] - t[1]) * dir[1];
+        if u <= mn_u + 0.25 * u_len {
+            z_lo_sum += p[2];
+            z_lo_cnt += 1;
+        } else if u >= mx_u - 0.25 * u_len {
+            z_hi_sum += p[2];
+            z_hi_cnt += 1;
+        }
+    }
+
+    // Orient `dir` so `start` is the bottom end and `end` is the top end
+    let (s_u, e_u) = if z_lo_cnt > 0
+        && z_hi_cnt > 0
+        && (z_lo_sum / z_lo_cnt as f64) > (z_hi_sum / z_hi_cnt as f64) + 0.05
+    {
+        dir = [-dir[0], -dir[1]];
+        (-mx_u, -mn_u)
+    } else {
+        (mn_u, mx_u)
+    };
+    let perp = [-dir[1], dir[0]];
+    let mid_v = if z_lo_cnt > 0
+        && z_hi_cnt > 0
+        && (z_lo_sum / z_lo_cnt as f64) > (z_hi_sum / z_hi_cnt as f64) + 0.05
+    {
+        -0.5 * (mn_v + mx_v)
+    } else {
+        0.5 * (mn_v + mx_v)
+    };
+
+    let start = [
+        t[0] + dir[0] * s_u + perp[0] * mid_v,
+        t[1] + dir[1] * s_u + perp[1] * mid_v,
+        z_min,
+    ];
+    let end = [
+        t[0] + dir[0] * e_u + perp[0] * mid_v,
+        t[1] + dir[1] * e_u + perp[1] * mid_v,
+        z_max,
+    ];
+    let width = attr_width.unwrap_or_else(|| (mx_v - mn_v).max(0.6));
+    (start, end, width)
+}
+
 fn extract_stair_flight(
     graph: &StepGraph,
     fl_ent: &StepEntity,
@@ -2158,7 +2876,6 @@ fn extract_stair_flight(
 ) -> (Flight, Mesh3D, Option<f64>, Option<f64>) {
     let world_mat = element_world_mat(graph, fl_ent, units, rebase_vec);
     let mesh = extract_product_mesh(graph, fl_ent, &world_mat, units);
-    let bbox = mesh.bbox();
 
     let risers = fl_ent
         .arg(8)
@@ -2166,6 +2883,9 @@ fn extract_stair_flight(
         .or_else(|| {
             prop_idx
                 .get_prop(fl_ent.id, "Pset_StairFlightCommon", "NumberOfRiser")
+                .or_else(|| {
+                    prop_idx.get_prop(fl_ent.id, "Pset_StairFlightCommon", "NumberOfRisers")
+                })
                 .and_then(|v| v.as_i64())
         })
         .unwrap_or(16)
@@ -2200,36 +2920,17 @@ fn extract_stair_flight(
                 .and_then(|v| v.as_f64())
                 .map(|v| v * units.length_to_m)
         });
+    let attr_width = prop_idx
+        .get_prop(fl_ent.id, "Pset_StairFlightCommon", "Width")
+        .or_else(|| prop_idx.get_prop(fl_ent.id, "Pset_StairFlightCommon", "ClearWidth"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v * units.length_to_m)
+        .or_else(|| prop_idx.get_quantity(fl_ent.id, "WIDTH"))
+        .filter(|&w| w > 0.2);
 
-    let (start, end, width) = if let Some((mn, mx)) = bbox {
-        let dx = mx[0] - mn[0];
-        let dy = mx[1] - mn[1];
-        if dx >= dy {
-            (
-                [mn[0], 0.5 * (mn[1] + mx[1]), mn[2]],
-                [mx[0], 0.5 * (mn[1] + mx[1]), mx[2]],
-                dy.max(0.9),
-            )
-        } else {
-            (
-                [0.5 * (mn[0] + mx[0]), mn[1], mn[2]],
-                [0.5 * (mn[0] + mx[0]), mx[1], mx[2]],
-                dx.max(0.9),
-            )
-        }
-    } else {
-        let t = world_mat.translation();
-        let rh = riser_h.unwrap_or(0.17);
-        let tl = tread_l.unwrap_or(0.28);
-        let run = (treads as f64) * tl;
-        let rise = (risers as f64) * rh;
-        let dir = world_mat.x_axis();
-        (
-            t,
-            [t[0] + dir[0] * run, t[1] + dir[1] * run, t[2] + rise],
-            1.1,
-        )
-    };
+    let (start, end, width) = compute_oriented_flight_geometry(
+        &world_mat, &mesh, risers, treads, riser_h, tread_l, attr_width,
+    );
 
     let final_mesh = if !mesh.is_empty() {
         mesh
@@ -2238,11 +2939,11 @@ fn extract_stair_flight(
         build_wall_mesh_with_openings(
             &[Curve2::Line {
                 start: [start[0], start[1]],
-                end: [start[0] + dir_xy[0].max(0.01), start[1] + dir_xy[1]],
+                end: [start[0] + dir_xy[0], start[1] + dir_xy[1]],
             }],
             width,
             start[2],
-            (end[2] - start[2]).max(0.3),
+            (end[2] - start[2]).abs().max(0.3),
             &[],
         )
     };
@@ -2260,6 +2961,257 @@ fn extract_stair_flight(
         riser_h,
         tread_l,
     )
+}
+
+fn compute_oriented_fixture_box(world_mat: &Mat4, mesh: &Mesh3D) -> ([f64; 3], f64, f64, f64, f64) {
+    let t = world_mat.translation();
+    let x_raw = world_mat.x_axis();
+    let xl = x_raw[0].hypot(x_raw[1]);
+    let ux = if xl > 1e-6 {
+        [x_raw[0] / xl, x_raw[1] / xl]
+    } else {
+        [1.0, 0.0]
+    };
+    let uy = [-ux[1], ux[0]];
+    let rotation_rad = ux[1].atan2(ux[0]);
+
+    if mesh.positions.is_empty() {
+        return (t, 0.6, 0.6, 0.8, rotation_rad);
+    }
+
+    let mut mn_u = f64::INFINITY;
+    let mut mx_u = f64::NEG_INFINITY;
+    let mut mn_v = f64::INFINITY;
+    let mut mx_v = f64::NEG_INFINITY;
+    let mut mn_z = f64::INFINITY;
+    let mut mx_z = f64::NEG_INFINITY;
+    for p in &mesh.positions {
+        let rx = p[0] - t[0];
+        let ry = p[1] - t[1];
+        let u = rx * ux[0] + ry * ux[1];
+        let v = rx * uy[0] + ry * uy[1];
+        mn_u = mn_u.min(u);
+        mx_u = mx_u.max(u);
+        mn_v = mn_v.min(v);
+        mx_v = mx_v.max(v);
+        mn_z = mn_z.min(p[2]);
+        mx_z = mx_z.max(p[2]);
+    }
+    let mid_u = 0.5 * (mn_u + mx_u);
+    let mid_v = 0.5 * (mn_v + mx_v);
+    let center = [
+        t[0] + ux[0] * mid_u + uy[0] * mid_v,
+        t[1] + ux[1] * mid_u + uy[1] * mid_v,
+        0.5 * (mn_z + mx_z),
+    ];
+    let width = (mx_u - mn_u).max(0.05);
+    let depth = (mx_v - mn_v).max(0.05);
+    let height = (mx_z - mn_z).max(0.05);
+    (center, width, depth, height, rotation_rad)
+}
+
+fn classify_fixture_kind(
+    ent: &StepEntity,
+    type_ent: Option<&StepEntity>,
+    width: f64,
+    depth: f64,
+    height: f64,
+) -> String {
+    match ent.entity_type.as_str() {
+        "IFCCOLUMN" | "IFCCOLUMNSTANDARDCASE" => return "column".to_string(),
+        "IFCBEAM" | "IFCBEAMSTANDARDCASE" => return "beam".to_string(),
+        "IFCTRANSPORTELEMENT" => return "elevator".to_string(),
+        _ => {}
+    }
+
+    let mut hay = String::new();
+    for src in [Some(ent), type_ent].into_iter().flatten() {
+        for idx in [2usize, 3, 4] {
+            if let Some(s) = src.arg(idx).and_then(|v| v.as_str()) {
+                hay.push(' ');
+                hay.push_str(s);
+            }
+        }
+        // PredefinedType on IFC4 entities (arg 8 on instances, arg 8 on some types)
+        for idx in [8usize, 9] {
+            if let Some(en) = src.arg(idx).and_then(|v| v.as_enum()) {
+                hay.push(' ');
+                hay.push_str(en);
+            }
+        }
+    }
+    let lower = hay.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|t| lower.contains(t) || hay.contains(t));
+
+    if has(&["elevator", "lift", "מעלית"]) {
+        return "elevator".to_string();
+    }
+    if has(&[
+        "toilet",
+        "watercloset",
+        "wc",
+        "urinal",
+        "bidet",
+        "אסלה",
+        "שירותים",
+        "משתנה",
+        "בידה",
+    ]) {
+        return "toilet".to_string();
+    }
+    if has(&["shower", "מקלחון", "מקלחת"]) {
+        return "shower".to_string();
+    }
+    if has(&["bathtub", "bath", "אמבטיה", "אמבט"]) {
+        return "bath".to_string();
+    }
+    if has(&[
+        "washingmachine",
+        "washer",
+        "dryer",
+        "laundry",
+        "כביסה",
+        "מייבש",
+    ]) {
+        return "washer".to_string();
+    }
+    if has(&["washhandbasin", "basin", "sink", "lavatory", "כיור"]) {
+        return "sink".to_string();
+    }
+    if has(&[
+        "kitchen",
+        "counter",
+        "worktop",
+        "countertop",
+        "שיש",
+        "דלפק",
+        "מטבח",
+        "משטח עבודה",
+    ]) {
+        return "kitchen_counter".to_string();
+    }
+    if has(&["bed", "מיטה"]) {
+        if has(&["double", "queen", "king", "זוגית", "זוגי"])
+            || (width.max(depth) >= 1.70 && width.min(depth) >= 1.35)
+        {
+            return "bed_double".to_string();
+        }
+        return "bed_single".to_string();
+    }
+    if has(&[
+        "sofa",
+        "couch",
+        "settee",
+        "loveseat",
+        "sectional",
+        "ספה",
+        "כורסה",
+    ]) {
+        return "sofa".to_string();
+    }
+    if has(&[
+        "tv",
+        "television",
+        "screen",
+        "monitor",
+        "טלוויזיה",
+        "טלויזיה",
+        "מסך",
+    ]) {
+        return "tv".to_string();
+    }
+    if has(&["coffee", "side table", "שולחן קפה", "שולחן סלון"]) {
+        return "coffee_table".to_string();
+    }
+    if has(&["dining", "שולחן אוכל", "פינת אוכל"]) {
+        return "dining_table".to_string();
+    }
+    if has(&[
+        "wardrobe",
+        "closet",
+        "armoire",
+        "cupboard",
+        "dresser",
+        "ארון",
+        "מלתחה",
+    ]) {
+        return "wardrobe".to_string();
+    }
+    if has(&["table", "desk", "שולחן"]) {
+        return if height <= 0.58 {
+            "coffee_table".to_string()
+        } else {
+            "dining_table".to_string()
+        };
+    }
+    if ent.entity_type == "IFCSANITARYTERMINAL" {
+        return "sink".to_string();
+    }
+    "furniture".to_string()
+}
+
+fn normalize_storey_references(doc: &mut CanonicalDocument, storey_remap: &HashMap<Uuid, Uuid>) {
+    if doc.building.storeys.is_empty() {
+        return;
+    }
+    let valid_ids: HashSet<Uuid> = doc.building.storeys.iter().map(|s| s.id).collect();
+    let fallback = doc.building.storeys[0].id;
+    let fix = |id: &mut Uuid| {
+        if let Some(&mapped) = storey_remap.get(id) {
+            *id = mapped;
+        }
+        if !valid_ids.contains(id) {
+            *id = fallback;
+        }
+    };
+
+    for w in &mut doc.building.walls {
+        fix(&mut w.storey);
+    }
+    let wall_storeys: HashMap<Uuid, Uuid> = doc
+        .building
+        .walls
+        .iter()
+        .map(|w| (w.id, w.storey))
+        .collect();
+    for o in &mut doc.building.openings {
+        if let Some(&ws) = wall_storeys.get(&o.host) {
+            o.storey = ws;
+        } else {
+            fix(&mut o.storey);
+        }
+    }
+    for s in &mut doc.building.slabs {
+        fix(&mut s.storey);
+    }
+    for r in &mut doc.building.roofs {
+        fix(&mut r.storey);
+    }
+    for st in &mut doc.building.stairs {
+        fix(&mut st.storey);
+        if let Some(ref mut ts) = st.to_storey {
+            fix(ts);
+            if *ts == st.storey {
+                st.to_storey = None;
+            }
+        }
+    }
+    for rl in &mut doc.building.railings {
+        fix(&mut rl.storey);
+    }
+    for sp in &mut doc.building.spaces {
+        fix(&mut sp.storey);
+    }
+    for fx in &mut doc.building.fixtures {
+        fix(&mut fx.storey);
+    }
+    for sh in &mut doc.shapes {
+        if let Some(ref mut sid) = sh.storey {
+            fix(sid);
+        } else {
+            sh.storey = Some(fallback);
+        }
+    }
 }
 
 fn polygon_centroid(poly: &[[f64; 2]]) -> [f64; 2] {

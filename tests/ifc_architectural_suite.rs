@@ -1125,3 +1125,984 @@ fn custom_source_pset_name_library_and_cli() {
         "CLI custom pset count: {cli_custom_count}"
     );
 }
+
+fn assert_no_orphaned_storey_ids(doc: &nimer_ifc::model::CanonicalDocument) {
+    let valid: std::collections::HashSet<_> = doc.building.storeys.iter().map(|s| s.id).collect();
+    assert!(!valid.is_empty(), "expected at least one storey");
+    for w in &doc.building.walls {
+        assert!(valid.contains(&w.storey), "orphan wall storey: {}", w.label);
+    }
+    for o in &doc.building.openings {
+        assert!(
+            valid.contains(&o.storey),
+            "orphan opening storey: {}",
+            o.label
+        );
+    }
+    for s in &doc.building.slabs {
+        assert!(valid.contains(&s.storey), "orphan slab storey: {}", s.label);
+    }
+    for r in &doc.building.roofs {
+        assert!(valid.contains(&r.storey), "orphan roof storey: {}", r.label);
+    }
+    for st in &doc.building.stairs {
+        assert!(
+            valid.contains(&st.storey),
+            "orphan stair storey: {}",
+            st.label
+        );
+        if let Some(ts) = st.to_storey {
+            assert!(valid.contains(&ts), "orphan stair to_storey: {}", st.label);
+        }
+    }
+    for rl in &doc.building.railings {
+        assert!(
+            valid.contains(&rl.storey),
+            "orphan railing storey: {}",
+            rl.label
+        );
+    }
+    for sp in &doc.building.spaces {
+        assert!(
+            valid.contains(&sp.storey),
+            "orphan space storey: {}",
+            sp.label
+        );
+    }
+    for fx in &doc.building.fixtures {
+        assert!(
+            valid.contains(&fx.storey),
+            "orphan fixture storey: {}",
+            fx.label
+        );
+    }
+    for sh in &doc.shapes {
+        let sid = sh.storey.expect("shape must have storey");
+        assert!(valid.contains(&sid), "orphan shape storey: {}", sh.label);
+    }
+}
+
+fn mesh_signed_volume(mesh: &nimer_ifc::model::Mesh3D) -> f64 {
+    let mut vol6 = 0.0_f64;
+    for &[i0, i1, i2] in &mesh.indices {
+        let a = mesh.positions[i0 as usize];
+        let b = mesh.positions[i1 as usize];
+        let c = mesh.positions[i2 as usize];
+        let bx = b[1] * c[2] - b[2] * c[1];
+        let by = b[2] * c[0] - b[0] * c[2];
+        let bz = b[0] * c[1] - b[1] * c[0];
+        vol6 += a[0] * bx + a[1] * by + a[2] * bz;
+    }
+    vol6 / 6.0
+}
+
+#[test]
+fn angled_wall_1_37_deg_opening_projection_material_layer_set_and_sleeve_filter() {
+    use nimer_ifc::read_ifc_with_meshes;
+
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    let angle = 1.37_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+
+    // Synthetic IFC2x3 file with:
+    // - 1.37° angled wall (no 'Axis' rep — derived from analytical rotated extrusion profile!)
+    // - IfcMaterialLayerSetUsage (layers 0.02 + 0.20 + 0.06 = 0.28 m) overriding Qto_WallBaseQuantities.Width (0.22 m)
+    // - Door opening at exact wall offset 2.00 m, width 0.90 m (no OverallWidth attr -> must measure exact 0.90 m via true vertex projection)
+    // - Tiny MEP pipe sleeve (0.15 m x 0.15 m) with no filler -> cuts void in wall mesh, excluded from doc.building.openings!
+    // - Swapped local X/Y profile wall (XDim=0.18, YDim=5.0) keeping exact 5.0 m length & 0.18 m thickness
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView_V2.0]'),'2;1');
+FILE_NAME('angled_wall.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);
+#3=IFCUNITASSIGNMENT((#1,#2));
+#4=IFCCARTESIANPOINT((0.,0.,0.));
+#5=IFCDIRECTION((0.,0.,1.));
+#6=IFCDIRECTION((1.,0.,0.));
+#7=IFCAXIS2PLACEMENT3D(#4,#5,#6);
+#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#7,$);
+#9=IFCPROJECT('{pg}',$,'Angled Wall Test',$,$,$,$,(#8),#3);
+#10=IFCLOCALPLACEMENT($,#7);
+#11=IFCSITE('{sg}',$,'Site',$,$,#10,$,$,.ELEMENT.,$,$,$,$,$);
+#12=IFCBUILDING('{bg}',$,'Bldg',$,$,#10,$,$,.ELEMENT.,$,$,$);
+#13=IFCBUILDINGSTOREY('{stg}',$,'GF',$,$,#10,$,'Ground',.ELEMENT.,0.);
+#14=IFCRELAGGREGATES('{ra1}',$,$,$,#9,(#11));
+#15=IFCRELAGGREGATES('{ra2}',$,$,$,#11,(#12));
+#16=IFCRELAGGREGATES('{ra3}',$,$,$,#12,(#13));
+
+/* 1.37 degree angled wall (10.0m long, 0.25m extrusion thick, MaterialLayerSet=0.28m, Qto Width=0.22m) */
+#20=IFCDIRECTION(({c:.10},{s:.10},0.));
+#21=IFCAXIS2PLACEMENT3D(#4,#5,#20);
+#22=IFCLOCALPLACEMENT(#10,#21);
+#23=IFCCARTESIANPOINT((5.,0.));
+#24=IFCDIRECTION((1.,0.));
+#25=IFCAXIS2PLACEMENT2D(#23,#24);
+#26=IFCRECTANGLEPROFILEDEF(.AREA.,'AngledProf',#25,10.,0.25);
+#27=IFCEXTRUDEDAREASOLID(#26,#7,#5,3.0);
+#28=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#27));
+#29=IFCPRODUCTDEFINITIONSHAPE($,$,(#28));
+#30=IFCWALL('{wg}',$,'W-ANGLED-137',$,$,#22,#29,'W137');
+
+/* Material layer set: 0.02 + 0.20 + 0.06 = 0.28 m */
+#31=IFCMATERIAL('Plaster');
+#32=IFCMATERIAL('Block');
+#33=IFCMATERIAL('Insulation');
+#34=IFCMATERIALLAYER(#31,0.02,.F.);
+#35=IFCMATERIALLAYER(#32,0.20,.F.);
+#36=IFCMATERIALLAYER(#33,0.06,.F.);
+#37=IFCMATERIALLAYERSET((#34,#35,#36),'ExtWallLayers');
+#38=IFCMATERIALLAYERSETUSAGE(#37,.AXIS2.,.POSITIVE.,-0.14);
+#39=IFCRELASSOCIATESMATERIAL('{rm}',$,$,$,(#30),#38);
+#40=IFCQUANTITYLENGTH('Width',$,$,0.22);
+#41=IFCELEMENTQUANTITY('{qt}',$,'Qto_WallBaseQuantities',$,$,(#40));
+#42=IFCRELDEFINESBYPROPERTIES('{rq}',$,$,$,(#30),#41);
+
+/* Door opening at exact wall offset 2.0m, width 0.90m (no attr width -> projected vertices) */
+#50=IFCCARTESIANPOINT((2.0,0.,0.));
+#51=IFCAXIS2PLACEMENT3D(#50,#5,#6);
+#52=IFCLOCALPLACEMENT(#22,#51);
+#53=IFCCARTESIANPOINT((0.45,0.));
+#54=IFCAXIS2PLACEMENT2D(#53,#24);
+#55=IFCRECTANGLEPROFILEDEF(.AREA.,'DoorOpProf',#54,0.90,0.32);
+#56=IFCEXTRUDEDAREASOLID(#55,#7,#5,2.10);
+#57=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#56));
+#58=IFCPRODUCTDEFINITIONSHAPE($,$,(#57));
+#59=IFCOPENINGELEMENT('{opg}',$,'OP-ANG',$,$,#52,#58,$);
+#60=IFCRELVOIDSELEMENT('{rv1}',$,$,$,#30,#59);
+#61=IFCLOCALPLACEMENT(#52,#7);
+#62=IFCDOOR('{dg}',$,'D-ANG',$,$,#61,#58,$,$,$);
+#63=IFCRELFILLSELEMENT('{rf1}',$,$,$,#59,#62);
+
+/* Tiny MEP pipe sleeve (0.15m x 0.15m) with no filler */
+#70=IFCCARTESIANPOINT((6.5,0.,0.6));
+#71=IFCAXIS2PLACEMENT3D(#70,#5,#6);
+#72=IFCLOCALPLACEMENT(#22,#71);
+#73=IFCCARTESIANPOINT((0.075,0.));
+#74=IFCAXIS2PLACEMENT2D(#73,#24);
+#75=IFCRECTANGLEPROFILEDEF(.AREA.,'SleeveProf',#74,0.15,0.40);
+#76=IFCEXTRUDEDAREASOLID(#75,#7,#5,0.15);
+#77=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#76));
+#78=IFCPRODUCTDEFINITIONSHAPE($,$,(#77));
+#79=IFCOPENINGELEMENT('{slvg}',$,'PIPE-SLEEVE',$,$,#72,#78,$);
+#80=IFCRELVOIDSELEMENT('{rv2}',$,$,$,#30,#79);
+
+/* Swapped local X/Y wall (XDim=0.18, YDim=5.0) */
+#81=IFCCARTESIANPOINT((0.,4.,0.));
+#82=IFCAXIS2PLACEMENT3D(#81,#5,#6);
+#83=IFCLOCALPLACEMENT(#10,#82);
+#84=IFCCARTESIANPOINT((0.,2.5));
+#85=IFCAXIS2PLACEMENT2D(#84,#24);
+#86=IFCRECTANGLEPROFILEDEF(.AREA.,'SwappedProf',#85,0.18,5.0);
+#87=IFCEXTRUDEDAREASOLID(#86,#7,#5,2.8);
+#88=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#87));
+#89=IFCPRODUCTDEFINITIONSHAPE($,$,(#88));
+#90=IFCWALL('{wsg}',$,'W-SWAPPED-XY',$,$,#83,#89,'WSWAP');
+
+#99=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc}',$,$,$,(#30,#62,#90),#13);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        pg = g("ap"),
+        sg = g("as"),
+        bg = g("ab"),
+        stg = g("ast"),
+        ra1 = g("ara1"),
+        ra2 = g("ara2"),
+        ra3 = g("ara3"),
+        c = c,
+        s = s,
+        wg = g("aw1"),
+        rm = g("arm"),
+        qt = g("aqt"),
+        rq = g("arq"),
+        opg = g("aop"),
+        rv1 = g("arv1"),
+        dg = g("ad1"),
+        rf1 = g("arf1"),
+        slvg = g("aslv"),
+        rv2 = g("arv2"),
+        wsg = g("aws"),
+        rc = g("arc"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let mapped = read_ifc_with_meshes(&ifc).unwrap();
+    let doc = &mapped.document;
+    assert_no_orphaned_storey_ids(doc);
+
+    // 1. Verify exact 1.37° angle preserved (NOT snapped to Manhattan!)
+    let w_ang = doc
+        .building
+        .walls
+        .iter()
+        .find(|w| w.label == "W-ANGLED-137")
+        .unwrap();
+    let ws = w_ang.axis[0].start_point();
+    let we = w_ang.axis[0].end_point();
+    let wall_angle_deg = (we[1] - ws[1]).atan2(we[0] - ws[0]).to_degrees();
+    assert!(
+        (wall_angle_deg - 1.37).abs() < 0.01,
+        "expected exact 1.37° wall angle, got {wall_angle_deg}°"
+    );
+    assert!((w_ang.axis[0].length() - 10.0).abs() < 1e-3);
+
+    // 2. Verify IfcMaterialLayerSetUsage thickness (0.28 m) takes precedence over Qto_WallBaseQuantities.Width (0.22 m)
+    assert!(
+        (w_ang.thickness.value - 0.28).abs() < 1e-4,
+        "expected material layer thickness 0.28 m, got {}",
+        w_ang.thickness.value
+    );
+
+    // 3. Verify door opening measured by true vertex projection (0.90 m width, 2.00 m offset)
+    //    AND tiny MEP pipe sleeve excluded from regulated openings list!
+    assert_eq!(
+        doc.building.openings.len(),
+        1,
+        "MEP pipe sleeve must be excluded from openings list; got {:?}",
+        doc.building.openings
+    );
+    let door = &doc.building.openings[0];
+    assert_eq!(door.label, "D-ANG");
+    assert!(
+        (door.width.value - 0.90).abs() < 1e-3,
+        "expected exact 0.90 m projected door width, got {}",
+        door.width.value
+    );
+    assert!(
+        (door.offset - 2.00).abs() < 1e-3,
+        "expected exact 2.00 m offset along angled wall, got {}",
+        door.offset
+    );
+
+    // Verify sleeve cut a void in the wall mesh (more triangles than single door cutout!)
+    let w_mesh = mapped.meshes.get(&w_ang.id).unwrap();
+    assert!(
+        w_mesh.indices.len() >= 36,
+        "expected both door and sleeve voids cut in wall mesh, got {} tris",
+        w_mesh.indices.len()
+    );
+
+    // 4. Verify swapped local X/Y profile wall keeps exact 5.0 m length & 0.18 m thickness
+    let w_swap = doc
+        .building
+        .walls
+        .iter()
+        .find(|w| w.label == "W-SWAPPED-XY")
+        .unwrap();
+    assert!((w_swap.axis[0].length() - 5.0).abs() < 1e-3);
+    assert!((w_swap.thickness.value - 0.18).abs() < 1e-3);
+}
+
+#[test]
+fn gable_boolean_clipping_wall_keeps_both_roof_cut_and_door_void() {
+    use nimer_ifc::read_ifc_with_meshes;
+
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    // Wall 10 m long, 0.25 m thick, extruded to 5.0 m height.
+    // Clipped by two roof slope planes meeting at center (x=5.0, z=4.5) and eaves (x=0/10, z=2.5).
+    // Hosts a 1.0 m x 2.1 m door at offset 4.5 m..5.5 m!
+    let slope_len = (5.0_f64 * 5.0 + 2.0 * 2.0).sqrt();
+    let nx_l = -2.0 / slope_len;
+    let nz_l = 5.0 / slope_len;
+    let nx_r = 2.0 / slope_len;
+    let nz_r = 5.0 / slope_len;
+
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('gable_door.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);
+#3=IFCUNITASSIGNMENT((#1,#2));
+#4=IFCCARTESIANPOINT((0.,0.,0.));
+#5=IFCDIRECTION((0.,0.,1.));
+#6=IFCDIRECTION((1.,0.,0.));
+#7=IFCAXIS2PLACEMENT3D(#4,#5,#6);
+#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#7,$);
+#9=IFCPROJECT('{pg}',$,'Gable Door',$,$,$,$,(#8),#3);
+#10=IFCLOCALPLACEMENT($,#7);
+#11=IFCSITE('{sg}',$,'Site',$,$,#10,$,$,.ELEMENT.,$,$,$,$,$);
+#12=IFCBUILDING('{bg}',$,'House',$,$,#10,$,$,.ELEMENT.,$,$,$);
+#13=IFCBUILDINGSTOREY('{stg}',$,'GF',$,$,#10,$,'GF',.ELEMENT.,0.);
+#14=IFCRELAGGREGATES('{ra1}',$,$,$,#9,(#11));
+#15=IFCRELAGGREGATES('{ra2}',$,$,$,#11,(#12));
+#16=IFCRELAGGREGATES('{ra3}',$,$,$,#12,(#13));
+
+#20=IFCCARTESIANPOINT((5.,0.));
+#21=IFCDIRECTION((1.,0.));
+#22=IFCAXIS2PLACEMENT2D(#20,#21);
+#23=IFCRECTANGLEPROFILEDEF(.AREA.,'GableProf',#22,10.,0.25);
+#24=IFCEXTRUDEDAREASOLID(#23,#7,#5,5.0);
+#25=IFCCARTESIANPOINT((5.,0.,4.5));
+#26=IFCDIRECTION(({nx_l:.10},0.,{nz_l:.10}));
+#27=IFCAXIS2PLACEMENT3D(#25,#26,#6);
+#28=IFCPLANE(#27);
+#29=IFCHALFSPACESOLID(#28,.F.);
+#30=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#24,#29);
+#31=IFCDIRECTION(({nx_r:.10},0.,{nz_r:.10}));
+#32=IFCAXIS2PLACEMENT3D(#25,#31,#6);
+#33=IFCPLANE(#32);
+#34=IFCHALFSPACESOLID(#33,.F.);
+#35=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#30,#34);
+#36=IFCSHAPEREPRESENTATION(#8,'Body','Clipping',(#35));
+#37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));
+#38=IFCWALL('{wg}',$,'W-GABLE',$,$,#10,#37,$,.STANDARD.);
+
+#40=IFCCARTESIANPOINT((4.5,0.,0.));
+#41=IFCAXIS2PLACEMENT3D(#40,#5,#6);
+#42=IFCLOCALPLACEMENT(#10,#41);
+#43=IFCCARTESIANPOINT((0.5,0.));
+#44=IFCAXIS2PLACEMENT2D(#43,#21);
+#45=IFCRECTANGLEPROFILEDEF(.AREA.,'OpProf',#44,1.0,0.35);
+#46=IFCEXTRUDEDAREASOLID(#45,#7,#5,2.10);
+#47=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#46));
+#48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));
+#49=IFCOPENINGELEMENT('{opg}',$,'OP-GABLE',$,$,#42,#48,$,.OPENING.);
+#50=IFCRELVOIDSELEMENT('{rv}',$,$,$,#38,#49);
+#51=IFCDOOR('{dg}',$,'D-GABLE',$,$,#42,#48,$,2.10,1.00,$,.SINGLE_SWING_LEFT.,$,$);
+#52=IFCRELFILLSELEMENT('{rf}',$,$,$,#49,#51);
+#53=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc}',$,$,$,(#38,#51),#13);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        pg = g("gp"),
+        sg = g("gs"),
+        bg = g("gb"),
+        stg = g("gst"),
+        ra1 = g("gra1"),
+        ra2 = g("gra2"),
+        ra3 = g("gra3"),
+        nx_l = nx_l,
+        nz_l = nz_l,
+        nx_r = nx_r,
+        nz_r = nz_r,
+        wg = g("gw"),
+        opg = g("gop"),
+        rv = g("grv"),
+        dg = g("gd"),
+        rf = g("grf"),
+        rc = g("grc"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let mapped = read_ifc_with_meshes(&ifc).unwrap();
+    let w = &mapped.document.building.walls[0];
+    let mesh = mapped.meshes.get(&w.id).unwrap();
+
+    // Verify angled gable roof cut: peak at center x=5 is ~4.5m, ends at x=0/10 are ~2.5m
+    let end_max_z = mesh
+        .positions
+        .iter()
+        .filter(|p| p[0] < 0.1 || p[0] > 9.9)
+        .map(|p| p[2])
+        .fold(0.0_f64, f64::max);
+    let mid_max_z = mesh
+        .positions
+        .iter()
+        .filter(|p| (p[0] - 5.0).abs() < 0.5)
+        .map(|p| p[2])
+        .fold(0.0_f64, f64::max);
+    assert!(
+        (end_max_z - 2.5).abs() < 0.05,
+        "expected gable eaves height ~2.5 m, got {end_max_z}"
+    );
+    assert!(
+        (mid_max_z - 4.5).abs() < 0.05,
+        "expected gable peak height ~4.5 m, got {mid_max_z}"
+    );
+
+    // Verify door cutout IS punched (no wall triangle centroid inside door opening x=[4.6..5.4], z=[0.1..2.0])
+    for &[a, b, c] in &mesh.indices {
+        let cx = (mesh.positions[a as usize][0]
+            + mesh.positions[b as usize][0]
+            + mesh.positions[c as usize][0])
+            / 3.0;
+        let cz = (mesh.positions[a as usize][2]
+            + mesh.positions[b as usize][2]
+            + mesh.positions[c as usize][2])
+            / 3.0;
+        assert!(
+            !(cx > 4.6 && cx < 5.4 && cz > 0.1 && cz < 2.0),
+            "found unclipped wall triangle blocking door void at ({cx:.2}, {cz:.2})"
+        );
+    }
+}
+
+#[test]
+fn l_shaped_faceted_brep_slab_with_hole_and_polygonal_faceset_multi_voids() {
+    use nimer_ifc::geometry::signed_area_2d;
+    use nimer_ifc::model::curves_to_polygon;
+    use nimer_ifc::read_ifc_with_meshes;
+
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    // L-shaped slab (area = 6*4 - 2*2 = 20 m^2) with 1m x 1m inner hole (net area = 19 m^2)
+    // modeled purely as `IfcFacetedBrep` (NO `IfcExtrudedAreaSolid`).
+    // Plus a wall face using `IfcIndexedPolygonalFaceWithVoids` with TWO inner window holes!
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('brep_l_slab.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#3,$,$);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#4,$);
+#6=IFCPROJECT('{pg}',$,'L Slab',$,$,$,$,(#5),#2);
+#7=IFCLOCALPLACEMENT($,#4);
+#8=IFCSITE('{sg}',$,'Site',$,$,#7,$,$,.ELEMENT.,$,$,$,$,$);
+#9=IFCBUILDING('{bg}',$,'Bldg',$,$,#7,$,$,.ELEMENT.,$,$,$);
+#10=IFCBUILDINGSTOREY('{stg}',$,'GF',$,$,#7,$,'GF',.ELEMENT.,0.);
+#11=IFCRELAGGREGATES('{ra1}',$,$,$,#6,(#8));
+#12=IFCRELAGGREGATES('{ra2}',$,$,$,#8,(#9));
+#13=IFCRELAGGREGATES('{ra3}',$,$,$,#9,(#10));
+
+/* L-shape outer: (0,0)-(6,0)-(6,2)-(4,2)-(4,4)-(0,4), thickness 0.25m, hole (1,1)-(2,1)-(2,2)-(1,2) */
+#20=IFCCARTESIANPOINT((0.,0.,0.));
+#21=IFCCARTESIANPOINT((6.,0.,0.));
+#22=IFCCARTESIANPOINT((6.,2.,0.));
+#23=IFCCARTESIANPOINT((4.,2.,0.));
+#24=IFCCARTESIANPOINT((4.,4.,0.));
+#25=IFCCARTESIANPOINT((0.,4.,0.));
+#26=IFCCARTESIANPOINT((1.,1.,0.));
+#27=IFCCARTESIANPOINT((2.,1.,0.));
+#28=IFCCARTESIANPOINT((2.,2.,0.));
+#29=IFCCARTESIANPOINT((1.,2.,0.));
+#30=IFCCARTESIANPOINT((0.,0.,0.25));
+#31=IFCCARTESIANPOINT((6.,0.,0.25));
+#32=IFCCARTESIANPOINT((6.,2.,0.25));
+#33=IFCCARTESIANPOINT((4.,2.,0.25));
+#34=IFCCARTESIANPOINT((4.,4.,0.25));
+#35=IFCCARTESIANPOINT((0.,4.,0.25));
+#36=IFCCARTESIANPOINT((1.,1.,0.25));
+#37=IFCCARTESIANPOINT((2.,1.,0.25));
+#38=IFCCARTESIANPOINT((2.,2.,0.25));
+#39=IFCCARTESIANPOINT((1.,2.,0.25));
+#40=IFCPOLYLOOP((#20,#25,#24,#23,#22,#21));
+#41=IFCPOLYLOOP((#26,#27,#28,#29));
+#42=IFCFACEOUTERBOUND(#40,.T.);
+#43=IFCFACEBOUND(#41,.T.);
+#44=IFCFACE((#42,#43));
+#45=IFCPOLYLOOP((#30,#31,#32,#33,#34,#35));
+#46=IFCPOLYLOOP((#36,#39,#38,#37));
+#47=IFCFACEOUTERBOUND(#45,.T.);
+#48=IFCFACEBOUND(#46,.T.);
+#49=IFCFACE((#47,#48));
+#50=IFCCLOSEDSHELL((#44,#49));
+#51=IFCFACETEDBREP(#50);
+#52=IFCSHAPEREPRESENTATION(#5,'Body','Brep',(#51));
+#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));
+#54=IFCSLAB('{slg}',$,'SL-L-BREP',$,$,#7,#53,$,.FLOOR.);
+
+/* IfcPolygonalFaceSet with IfcIndexedPolygonalFaceWithVoids (2 window holes!) */
+#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(8.,0.,0.),(8.,0.,3.),(0.,0.,3.),(1.,0.,1.),(2.5,0.,1.),(2.5,0.,2.2),(1.,0.,2.2),(4.5,0.,1.),(6.,0.,1.),(6.,0.,2.2),(4.5,0.,2.2)));
+#61=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8),(9,10,11,12)));
+#62=IFCPOLYGONALFACESET(#60,.F.,(#61),$);
+#63=IFCSHAPEREPRESENTATION(#5,'Body','Tessellation',(#62));
+#64=IFCPRODUCTDEFINITIONSHAPE($,$,(#63));
+#65=IFCBUILDINGELEMENTPROXY('{pxg}',$,'PFS-TwoHoles',$,$,#7,#64,$,.NOTDEFINED.);
+
+#70=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc}',$,$,$,(#54,#65),#10);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        pg = g("lp"),
+        sg = g("ls"),
+        bg = g("lb"),
+        stg = g("lst"),
+        ra1 = g("lra1"),
+        ra2 = g("lra2"),
+        ra3 = g("lra3"),
+        slg = g("lsl"),
+        pxg = g("lpx"),
+        rc = g("lrc"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let mapped = read_ifc_with_meshes(&ifc).unwrap();
+    let slab = &mapped.document.building.slabs[0];
+    let outer_poly = curves_to_polygon(&slab.outline);
+    assert_eq!(
+        outer_poly.len(),
+        6,
+        "L-shaped slab must have 6 outer vertices, not 4-corner AABB: {:?}",
+        outer_poly
+    );
+    let outer_area = signed_area_2d(&outer_poly).abs();
+    assert!(
+        (outer_area - 20.0).abs() < 1e-3,
+        "expected L-slab outer area 20.0 m^2, got {outer_area}"
+    );
+    assert_eq!(slab.holes.len(), 1, "expected 1 inner hole on L-slab");
+    let hole_area = signed_area_2d(&curves_to_polygon(&slab.holes[0])).abs();
+    assert!(
+        (hole_area - 1.0).abs() < 1e-3,
+        "expected hole area 1.0 m^2, got {hole_area}"
+    );
+
+    // Check IfcIndexedPolygonalFaceWithVoids (outer 8*3=24, two holes 1.5*1.2=1.8 each -> net 20.4 m^2)
+    let pfs_shape = &mapped.document.shapes[0];
+    let pfs_mesh = mapped.meshes.get(&pfs_shape.id).unwrap();
+    let mut area = 0.0_f64;
+    for &[a, b, c] in &pfs_mesh.indices {
+        let p0 = pfs_mesh.positions[a as usize];
+        let p1 = pfs_mesh.positions[b as usize];
+        let p2 = pfs_mesh.positions[c as usize];
+        let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+        let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
+        assert!(
+            !(cx > 1.05 && cx < 2.45 && cz > 1.05 && cz < 2.15),
+            "triangle centroid inside hole 1 at ({cx}, {cz})"
+        );
+        assert!(
+            !(cx > 4.55 && cx < 5.95 && cz > 1.05 && cz < 2.15),
+            "triangle centroid inside hole 2 at ({cx}, {cz})"
+        );
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+    }
+    assert!(
+        (area - 20.4).abs() < 1e-3,
+        "expected net face area 20.4 m^2, got {area}"
+    );
+}
+
+#[test]
+fn mirrored_mapped_item_preserves_outward_winding_fixtures_and_storey_dedup() {
+    use nimer_ifc::read_ifc_with_meshes;
+
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    let he_bed = encode_step_string("מיטה זוגית");
+    let he_sofa = encode_step_string("ספה");
+    let he_toilet = encode_step_string("אסלה");
+    let he_sink = encode_step_string("כיור");
+
+    // Tests:
+    // 1. Mirrored `IfcMappedItem` (`Scale = -1.0` -> det < 0) on both `IfcFacetedBrep` box and `IfcExtrudedAreaSolid` box -> POSITIVE signed volume (outward normals!)
+    // 2. Duplicate near-identical datum storeys (`0.00 m` and `0.03 m`) merged into 1 storey with 0 orphaned `storey_id`s across all collections
+    // 3. Specific fixture classification (English & Hebrew): bed_double, sofa, toilet, sink, elevator, column, beam (0 generic "furniture"!)
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('mirror_fixtures.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#6,$);
+#8=IFCPROJECT('{pg}',$,'Mirror & Fixtures',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCSITE('{sg}',$,'Site',$,$,#9,$,$,.ELEMENT.,$,$,$,$,$);
+#11=IFCBUILDING('{bg}',$,'Bldg',$,$,#9,$,$,.ELEMENT.,$,$,$);
+#12=IFCBUILDINGSTOREY('{st0g}',$,'GF',$,$,#9,$,'Ground',.ELEMENT.,0.00);
+#13=IFCBUILDINGSTOREY('{st1g}',$,'GF_DUP',$,$,#9,$,'Dup',.ELEMENT.,0.03);
+#14=IFCBUILDINGSTOREY('{st2g}',$,'L1',$,$,#9,$,'First',.ELEMENT.,3.00);
+#15=IFCRELAGGREGATES('{ra1}',$,$,$,#8,(#10));
+#16=IFCRELAGGREGATES('{ra2}',$,$,$,#10,(#11));
+#17=IFCRELAGGREGATES('{ra3}',$,$,$,#11,(#12,#13,#14));
+
+/* Unit closed box IfcFacetedBrep mapped with non-uniform mirrored scale (-1, 1, 1) */
+#20=IFCCARTESIANPOINT((0.,0.,0.));
+#21=IFCCARTESIANPOINT((1.,0.,0.));
+#22=IFCCARTESIANPOINT((1.,1.,0.));
+#23=IFCCARTESIANPOINT((0.,1.,0.));
+#24=IFCCARTESIANPOINT((0.,0.,1.));
+#25=IFCCARTESIANPOINT((1.,0.,1.));
+#26=IFCCARTESIANPOINT((1.,1.,1.));
+#27=IFCCARTESIANPOINT((0.,1.,1.));
+#28=IFCPOLYLOOP((#20,#23,#22,#21));
+#29=IFCPOLYLOOP((#24,#25,#26,#27));
+#30=IFCPOLYLOOP((#20,#21,#25,#24));
+#31=IFCPOLYLOOP((#21,#22,#26,#25));
+#32=IFCPOLYLOOP((#22,#23,#27,#26));
+#33=IFCPOLYLOOP((#23,#20,#24,#27));
+#34=IFCFACEOUTERBOUND(#28,.T.);
+#35=IFCFACEOUTERBOUND(#29,.T.);
+#36=IFCFACEOUTERBOUND(#30,.T.);
+#37=IFCFACEOUTERBOUND(#31,.T.);
+#38=IFCFACEOUTERBOUND(#32,.T.);
+#39=IFCFACEOUTERBOUND(#33,.T.);
+#40=IFCFACE((#34));
+#41=IFCFACE((#35));
+#42=IFCFACE((#36));
+#43=IFCFACE((#37));
+#44=IFCFACE((#38));
+#45=IFCFACE((#39));
+#46=IFCCLOSEDSHELL((#40,#41,#42,#43,#44,#45));
+#47=IFCFACETEDBREP(#46);
+#48=IFCSHAPEREPRESENTATION(#7,'Body','Brep',(#47));
+#49=IFCREPRESENTATIONMAP(#6,#48);
+#50=IFCDIRECTION((0.,1.,0.));
+#51=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM(#5,#50,#3,-1.,#4,1.,1.);
+#52=IFCMAPPEDITEM(#49,#51);
+#53=IFCSHAPEREPRESENTATION(#7,'Body','MappedRepresentation',(#52));
+#54=IFCPRODUCTDEFINITIONSHAPE($,$,(#53));
+#55=IFCBUILDINGELEMENTPROXY('{pxg}',$,'MirroredBox',$,$,#9,#54,$,.NOTDEFINED.);
+
+/* Fixtures (Hebrew & English names + IFC4 classes) placed across BOTH GF and GF_DUP! */
+#60=IFCRECTANGLEPROFILEDEF(.AREA.,'FixProf',$,1.8,2.0);
+#61=IFCEXTRUDEDAREASOLID(#60,#6,#4,0.55);
+#62=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#61));
+#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#62));
+#70=IFCFURNITURE('{f1}',$,{he_bed},$,$,#9,#63,$,.BED.);
+#71=IFCFURNISHINGELEMENT('{f2}',$,{he_sofa},$,$,#9,#63,$);
+#72=IFCSANITARYTERMINAL('{f3}',$,{he_toilet},$,$,#9,#63,$,.TOILETPAN.);
+#73=IFCSANITARYTERMINAL('{f4}',$,{he_sink},$,$,#9,#63,$,.WASHHANDBASIN.);
+#74=IFCTRANSPORTELEMENT('{f5}',$,'Main Lift',$,$,#9,#63,$,.ELEVATOR.);
+#75=IFCCOLUMN('{f6}',$,'C-101',$,$,#9,#63,$,.COLUMN.);
+#76=IFCBEAM('{f7}',$,'B-101',$,$,#9,#63,$,.BEAM.);
+
+#80=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc0}',$,$,$,(#55,#70,#71,#72),#12);
+#81=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc1}',$,$,$,(#73,#74,#75,#76),#13);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        pg = g("mp"),
+        sg = g("ms"),
+        bg = g("mb"),
+        st0g = g("mst0"),
+        st1g = g("mst1"),
+        st2g = g("mst2"),
+        ra1 = g("mra1"),
+        ra2 = g("mra2"),
+        ra3 = g("mra3"),
+        pxg = g("mpx"),
+        he_bed = he_bed,
+        he_sofa = he_sofa,
+        he_toilet = he_toilet,
+        he_sink = he_sink,
+        f1 = g("mf1"),
+        f2 = g("mf2"),
+        f3 = g("mf3"),
+        f4 = g("mf4"),
+        f5 = g("mf5"),
+        f6 = g("mf6"),
+        f7 = g("mf7"),
+        rc0 = g("mrc0"),
+        rc1 = g("mrc1"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let mapped = read_ifc_with_meshes(&ifc).unwrap();
+    let doc = &mapped.document;
+
+    // 1. Duplicate datum storeys (0.00 m & 0.03 m) merged -> only 2 storeys remain, 0 orphans!
+    assert_eq!(doc.building.storeys.len(), 2);
+    assert_no_orphaned_storey_ids(doc);
+
+    // 2. Mirrored IfcMappedItem box keeps outward winding (positive signed volume +1.0 m^3)
+    let box_shape = &doc.shapes[0];
+    let box_mesh = mapped.meshes.get(&box_shape.id).unwrap();
+    let vol = mesh_signed_volume(box_mesh);
+    assert!(
+        (vol - 1.0).abs() < 1e-3,
+        "mirrored IfcMappedItem must have positive outward volume +1.0 m^3, got {vol}"
+    );
+
+    // 3. Specific fixtures classified with 0 generic "furniture"
+    let kinds: std::collections::BTreeSet<&str> = doc
+        .building
+        .fixtures
+        .iter()
+        .map(|f| f.kind.as_str())
+        .collect();
+    for expected in [
+        "bed_double",
+        "sofa",
+        "toilet",
+        "sink",
+        "elevator",
+        "column",
+        "beam",
+    ] {
+        assert!(
+            kinds.contains(expected),
+            "missing fixture kind '{expected}'; got {kinds:?}"
+        );
+    }
+    assert!(
+        !kinds.contains("furniture"),
+        "expected 0 generic 'furniture' fixtures, got {kinds:?}"
+    );
+
+    // Round-trip export passes validator with 0 errors and preserves fixtures
+    let written = write_ifc(doc).expect("write_ifc exports fixtures cleanly");
+    assert!(validate_ifc(&written.ifc_step).valid);
+    let rt = read_ifc(&written.ifc_step).unwrap();
+    assert_eq!(rt.document.building.fixtures.len(), 7);
+    assert_no_orphaned_storey_ids(&rt.document);
+}
+
+#[test]
+fn rotated_stair_flight_and_railing_pca_centerline() {
+    use nimer_ifc::read_ifc_with_meshes;
+
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    let angle = 37.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+
+    // Stair flight rotated 37°, run = 4.2 m along local +X, width = 1.2 m along local +Y
+    // Railing rotated 37° with length 4.2 m (must NOT produce world AABB diagonal!)
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('rotated_stair.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION(({c:.10},{s:.10},0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCAXIS2PLACEMENT3D(#3,#4,$);
+#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#7,$);
+#9=IFCPROJECT('{pg}',$,'Rotated Stair',$,$,$,$,(#8),#2);
+#10=IFCLOCALPLACEMENT($,#7);
+#11=IFCSITE('{sg}',$,'Site',$,$,#10,$,$,.ELEMENT.,$,$,$,$,$);
+#12=IFCBUILDING('{bg}',$,'Bldg',$,$,#10,$,$,.ELEMENT.,$,$,$);
+#13=IFCBUILDINGSTOREY('{stg}',$,'GF',$,$,#10,$,'GF',.ELEMENT.,0.);
+#14=IFCRELAGGREGATES('{ra1}',$,$,$,#9,(#11));
+#15=IFCRELAGGREGATES('{ra2}',$,$,$,#11,(#12));
+#16=IFCRELAGGREGATES('{ra3}',$,$,$,#12,(#13));
+
+#20=IFCLOCALPLACEMENT(#10,#6);
+#21=IFCCARTESIANPOINT((2.1,0.));
+#22=IFCDIRECTION((1.,0.));
+#23=IFCAXIS2PLACEMENT2D(#21,#22);
+#24=IFCRECTANGLEPROFILEDEF(.AREA.,'FlProf',#23,4.2,1.2);
+#25=IFCEXTRUDEDAREASOLID(#24,#7,#4,3.0);
+#26=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#25));
+#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));
+#28=IFCSTAIRFLIGHT('{flg}',$,'FL-37',$,$,#20,#27,$,16,15,0.1875,0.28,.STRAIGHT.);
+
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,'RlProf',#23,4.2,0.06);
+#31=IFCEXTRUDEDAREASOLID(#30,#7,#4,1.05);
+#32=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#31));
+#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#34=IFCRAILING('{rlg}',$,'RL-37',$,$,#20,#33,$,.HANDRAIL.);
+
+#40=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc}',$,$,$,(#28,#34),#13);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        pg = g("rp"),
+        sg = g("rs"),
+        bg = g("rb"),
+        stg = g("rst"),
+        ra1 = g("rra1"),
+        ra2 = g("rra2"),
+        ra3 = g("rra3"),
+        c = c,
+        s = s,
+        flg = g("rfl"),
+        rlg = g("rrl"),
+        rc = g("rrc"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let mapped = read_ifc_with_meshes(&ifc).unwrap();
+    let fl = &mapped.document.building.stairs[0].flights[0];
+    let fdx = fl.end[0] - fl.start[0];
+    let fdy = fl.end[1] - fl.start[1];
+    let f_ang = fdy.atan2(fdx).to_degrees();
+    assert!(
+        (f_ang - 37.0).abs() < 0.1,
+        "expected stair flight angle 37°, got {f_ang}°"
+    );
+    assert!(
+        (fdx.hypot(fdy) - 4.2).abs() < 0.01,
+        "expected stair flight run 4.2 m, got {}",
+        fdx.hypot(fdy)
+    );
+    assert!(
+        (fl.width - 1.2).abs() < 0.01,
+        "expected stair flight width 1.2 m, got {}",
+        fl.width
+    );
+
+    let rl = &mapped.document.building.railings[0];
+    let rdx = rl.path.last().unwrap()[0] - rl.path.first().unwrap()[0];
+    let rdy = rl.path.last().unwrap()[1] - rl.path.first().unwrap()[1];
+    let r_ang = rdy.atan2(rdx).to_degrees();
+    assert!(
+        (r_ang - 37.0).abs() < 0.1,
+        "expected railing path angle 37°, got {r_ang}°"
+    );
+    assert!(
+        (rdx.hypot(rdy) - 4.2).abs() < 0.01,
+        "expected railing path length 4.2 m, got {}",
+        rdx.hypot(rdy)
+    );
+}
+
+#[test]
+fn faceted_brep_angled_wall_face_pair_clustering_and_pca_railing() {
+    let g = |seed: &str| deterministic_ifc_guid(seed);
+    let angle = 1.37_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let len = 8.0_f64;
+    let half_t = 0.12_f64; // 0.24 m thick wall
+    let pt = |u: f64, v: f64, z: f64| -> (f64, f64, f64) { (u * c - v * s, u * s + v * c, z) };
+
+    let p0 = pt(0.0, -half_t, 0.0);
+    let p1 = pt(len, -half_t, 0.0);
+    let p2 = pt(len, half_t, 0.0);
+    let p3 = pt(0.0, half_t, 0.0);
+    let p4 = pt(0.0, -half_t, 2.9);
+    let p5 = pt(len, -half_t, 2.9);
+    let p6 = pt(len, half_t, 2.9);
+    let p7 = pt(0.0, half_t, 2.9);
+
+    let ifc = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('brep_angled.ifc','2026-12-30T10:00:00',(''),(''),'CAD','CAD','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#6,$);
+#8=IFCPROJECT('{pg}',$,'Brep Angled',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCSITE('{sg}',$,'Site',$,$,#9,$,$,.ELEMENT.,$,$,$,$,$);
+#11=IFCBUILDING('{bg}',$,'Bldg',$,$,#9,$,$,.ELEMENT.,$,$,$);
+#12=IFCBUILDINGSTOREY('{stg}',$,'GF',$,$,#9,$,'GF',.ELEMENT.,0.);
+#13=IFCRELAGGREGATES('{ra1}',$,$,$,#8,(#10));
+#14=IFCRELAGGREGATES('{ra2}',$,$,$,#10,(#11));
+#15=IFCRELAGGREGATES('{ra3}',$,$,$,#11,(#12));
+
+#20=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#21=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#22=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#23=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#24=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#25=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#26=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#27=IFCCARTESIANPOINT(({:.8},{:.8},{:.8}));
+#28=IFCPOLYLOOP((#20,#23,#22,#21));
+#29=IFCPOLYLOOP((#24,#25,#26,#27));
+#30=IFCPOLYLOOP((#20,#21,#25,#24));
+#31=IFCPOLYLOOP((#21,#22,#26,#25));
+#32=IFCPOLYLOOP((#22,#23,#27,#26));
+#33=IFCPOLYLOOP((#23,#20,#24,#27));
+#34=IFCFACEOUTERBOUND(#28,.T.);
+#35=IFCFACEOUTERBOUND(#29,.T.);
+#36=IFCFACEOUTERBOUND(#30,.T.);
+#37=IFCFACEOUTERBOUND(#31,.T.);
+#38=IFCFACEOUTERBOUND(#32,.T.);
+#39=IFCFACEOUTERBOUND(#33,.T.);
+#40=IFCFACE((#34));
+#41=IFCFACE((#35));
+#42=IFCFACE((#36));
+#43=IFCFACE((#37));
+#44=IFCFACE((#38));
+#45=IFCFACE((#39));
+#46=IFCCLOSEDSHELL((#40,#41,#42,#43,#44,#45));
+#47=IFCFACETEDBREP(#46);
+#48=IFCSHAPEREPRESENTATION(#7,'Body','Brep',(#47));
+#49=IFCPRODUCTDEFINITIONSHAPE($,$,(#48));
+#50=IFCWALL('{wg}',$,'W-BREP-137',$,$,#9,#49,$,.NOTDEFINED.);
+#51=IFCRAILING('{rlg}',$,'RL-BREP-137',$,$,#9,#49,$,.GUARDRAIL.);
+#52=IFCRELCONTAINEDINSPATIALSTRUCTURE('{rc}',$,$,$,(#50,#51),#12);
+ENDSEC;
+END-ISO-10303-21;
+"#,
+        p0.0,
+        p0.1,
+        p0.2,
+        p1.0,
+        p1.1,
+        p1.2,
+        p2.0,
+        p2.1,
+        p2.2,
+        p3.0,
+        p3.1,
+        p3.2,
+        p4.0,
+        p4.1,
+        p4.2,
+        p5.0,
+        p5.1,
+        p5.2,
+        p6.0,
+        p6.1,
+        p6.2,
+        p7.0,
+        p7.1,
+        p7.2,
+        pg = g("bp"),
+        sg = g("bs"),
+        bg = g("bb"),
+        stg = g("bst"),
+        ra1 = g("bra1"),
+        ra2 = g("bra2"),
+        ra3 = g("bra3"),
+        wg = g("bw"),
+        rlg = g("brl"),
+        rc = g("brc"),
+    );
+
+    assert!(validate_ifc(&ifc).valid);
+    let out = read_ifc(&ifc).unwrap();
+    let w = &out.document.building.walls[0];
+    let ws = w.axis[0].start_point();
+    let we = w.axis[0].end_point();
+    let wall_ang = (we[1] - ws[1]).atan2(we[0] - ws[0]).to_degrees();
+    assert!(
+        (wall_ang - 1.37).abs() < 0.02,
+        "B-Rep face pair clustering must preserve exact 1.37° angle, got {wall_ang}°"
+    );
+    assert!(
+        (w.axis[0].length() - 8.0).abs() < 1e-2,
+        "expected length 8.0 m, got {}",
+        w.axis[0].length()
+    );
+    assert!(
+        (w.thickness.value - 0.24).abs() < 1e-3,
+        "expected exact 0.24 m perpendicular face distance, got {}",
+        w.thickness.value
+    );
+
+    let rl = &out.document.building.railings[0];
+    let rdx = rl.path[1][0] - rl.path[0][0];
+    let rdy = rl.path[1][1] - rl.path[0][1];
+    let rl_ang = rdy.atan2(rdx).to_degrees();
+    assert!(
+        (rl_ang - 1.37).abs() < 0.1,
+        "PCA railing centerline must preserve 1.37° angle (not AABB diagonal), got {rl_ang}°"
+    );
+}
