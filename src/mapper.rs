@@ -8,7 +8,8 @@ use crate::geometry::{
     derive_wall_axis_from_vertical_faces, extract_boolean_clips,
     extract_horizontal_footprint_with_holes, extract_primary_extrusion,
     extract_product_axis_curves, extract_product_mesh, extract_product_path_curves,
-    mesh_to_faceset, signed_area_2d, HalfSpaceClip, Profile2D, SampledCurve2D,
+    extrude_profile_to_mesh, mesh_to_faceset, signed_area_2d, HalfSpaceClip, Profile2D,
+    SampledCurve2D,
 };
 use crate::guid::{decompress_guid, deterministic_uuid};
 use crate::model::{
@@ -666,6 +667,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             extrusion_info.as_ref().map(|(p, _, _)| p),
             &raw_mesh,
             bbox,
+            &world_mat,
             &prop_idx,
             wall_ent.id,
         );
@@ -674,12 +676,17 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .unwrap_or((ValueSource::Import, Confidence::High));
 
         let unclipped_ext_h = extrusion_info.as_ref().map(|(_, _, h)| *h);
+        let qto_wall_h = prop_idx
+            .get_quantity(wall_ent.id, "HEIGHT")
+            .or_else(|| prop_idx.get_quantity(wall_ent.id, "NETHEIGHT"))
+            .or_else(|| prop_idx.get_quantity(wall_ent.id, "GROSSHEIGHT"))
+            .filter(|&h| h > 0.05);
         let height_val = if let Some((_, _, ext_h)) = extrusion_info {
             let actual_h = bbox
                 .map(|(mn, mx)| (mx[2] - mn[2]).max(ext_h.min(mx[2] - mn[2])))
                 .unwrap_or(ext_h);
             Val::new(actual_h, src_h_src, src_h_conf)
-        } else if let Some(qh) = prop_idx.get_quantity(wall_ent.id, "HEIGHT") {
+        } else if let Some(qh) = qto_wall_h {
             Val::new(qh, src_h_src, src_h_conf)
         } else if let Some((mn, mx)) = bbox {
             if mx[2] - mn[2] > 0.05 {
@@ -1080,10 +1087,56 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                 );
             }
             if m.is_empty() {
+                report.items.push(ReportItem {
+                    status: ReportStatus::Approximated,
+                    handle: wall
+                        .refs
+                        .first()
+                        .and_then(|r| r.handles.first().cloned())
+                        .unwrap_or_else(|| wall.label.clone()),
+                    entity_type: "IFCWALL".to_string(),
+                    sheet: None,
+                    message_he: "חיתוך בוליאני יצר גיאומטריה ריקה; נשמר גוף הקיר המקורי"
+                        .to_string(),
+                    message_en: "Boolean clip produced empty wall mesh; retained original body"
+                        .to_string(),
+                });
                 raw_mesh
             } else {
                 m
             }
+        } else if !cutouts.is_empty() && has_clip && bool_clips.is_empty() {
+            // Never silently return an uncut wall mesh when boolean operand could not be
+            // evaluated as half-space clips: cut openings into the wall extrusion and report it.
+            let handle = wall
+                .refs
+                .first()
+                .and_then(|r| r.handles.first().cloned())
+                .unwrap_or_else(|| wall.label.clone());
+            report.items.push(ReportItem {
+                status: ReportStatus::Approximated,
+                handle: handle.clone(),
+                entity_type: "IFCBOOLEANRESULT".to_string(),
+                sheet: None,
+                message_he: "אופרנד חיתוך בוליאני שאינו חצי-מרחב; הפתחים נחתכו בגוף הקיר המוחץ"
+                    .to_string(),
+                message_en:
+                    "Non-halfspace boolean clipping operand could not be evaluated; openings cut into extruded wall mesh"
+                        .to_string(),
+            });
+            report.warnings.push(format!(
+                "Wall {handle} has non-halfspace boolean operand; openings cut into extruded wall mesh"
+            ));
+            let base_h = unclipped_ext_h
+                .unwrap_or(wall.height.value)
+                .max(wall.height.value);
+            build_wall_mesh_with_openings(
+                &wall.axis,
+                wall.thickness.value,
+                abs_base,
+                base_h,
+                &cutouts,
+            )
         } else if !cutouts.is_empty() && !has_clip {
             build_wall_mesh_with_openings(
                 &wall.axis,
@@ -1093,6 +1146,27 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                 &cutouts,
             )
         } else if !raw_mesh.is_empty() {
+            if has_clip && bool_clips.is_empty() {
+                let handle = wall
+                    .refs
+                    .first()
+                    .and_then(|r| r.handles.first().cloned())
+                    .unwrap_or_else(|| wall.label.clone());
+                report.items.push(ReportItem {
+                    status: ReportStatus::Approximated,
+                    handle: handle.clone(),
+                    entity_type: "IFCBOOLEANRESULT".to_string(),
+                    sheet: None,
+                    message_he: "אופרנד חיתוך בוליאני שאינו חצי-מרחב נשמר בקירוב"
+                        .to_string(),
+                    message_en:
+                        "Non-halfspace boolean clipping operand approximated with raw representation"
+                            .to_string(),
+                });
+                report.warnings.push(format!(
+                    "Wall {handle} has non-halfspace boolean operand; raw mesh kept"
+                ));
+            }
             raw_mesh
         } else {
             build_wall_mesh_with_openings(
@@ -1133,7 +1207,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         architectural_step_ids.insert(slab_ent.id);
         let predef = slab_ent.arg(8).and_then(|v| v.as_enum()).unwrap_or("FLOOR");
         let world_mat = element_world_mat(graph, slab_ent, &units, rebase_vec);
-        let mesh = extract_product_mesh(graph, slab_ent, &world_mat, &units);
+        let mut mesh = extract_product_mesh(graph, slab_ent, &world_mat, &units);
         let bbox = mesh.bbox();
         let z_top = bbox
             .map(|(_, mx)| mx[2])
@@ -1144,36 +1218,76 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .copied()
             .unwrap_or(0.0);
 
-        let ext_info = extract_primary_extrusion(graph, slab_ent, &world_mat, &units);
-        let (outline, mut holes, thickness_m) = if let Some((prof, _, depth)) = ext_info {
-            (prof.outer_curves, prof.hole_curves, depth)
-        } else if let Some((outer_pts, hole_rings)) = extract_horizontal_footprint_with_holes(&mesh)
-        {
-            let thick = bbox
-                .map(|(mn, mx)| (mx[2] - mn[2]).max(0.05))
-                .unwrap_or(0.2);
-            (
-                polygon_to_curves(&outer_pts),
-                hole_rings.iter().map(|h| polygon_to_curves(h)).collect(),
-                thick,
-            )
-        } else if let Some((mn, mx)) = bbox {
-            let rect = vec![
-                [mn[0], mn[1]],
-                [mx[0], mn[1]],
-                [mx[0], mx[1]],
-                [mn[0], mx[1]],
-            ];
-            (
-                polygon_to_curves(&rect),
-                Vec::new(),
-                (mx[2] - mn[2]).max(0.2),
-            )
-        } else {
-            (Vec::new(), Vec::new(), 0.2)
-        };
+        let slab_explicit_thick = prop_idx
+            .get_material_layer_info(slab_ent.id)
+            .map(|m| m.total_thickness_m)
+            .or_else(|| prop_idx.get_quantity(slab_ent.id, "WIDTH"))
+            .or_else(|| prop_idx.get_quantity(slab_ent.id, "DEPTH"))
+            .or_else(|| prop_idx.get_quantity(slab_ent.id, "THICKNESS"))
+            .filter(|&t| t > 0.01);
 
-        // Also include vertical `IfcOpeningElement` voids cutting this slab!
+        let ext_info = extract_primary_extrusion(graph, slab_ent, &world_mat, &units);
+        let (outline, mut outer_pts_2d, mut hole_pts_2d, mut holes, thickness_m) =
+            if let Some((prof, _, depth)) = ext_info {
+                let thick = slab_explicit_thick.unwrap_or(depth);
+                (
+                    prof.outer_curves,
+                    prof.outer,
+                    prof.holes,
+                    prof.hole_curves,
+                    thick,
+                )
+            } else if let Some((outer_pts, hole_rings)) =
+                extract_horizontal_footprint_with_holes(&mesh)
+            {
+                let thick = slab_explicit_thick
+                    .or_else(|| bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(0.05)))
+                    .unwrap_or(0.2);
+                (
+                    polygon_to_curves(&outer_pts),
+                    outer_pts,
+                    hole_rings.clone(),
+                    hole_rings.iter().map(|h| polygon_to_curves(h)).collect(),
+                    thick,
+                )
+            } else if let Some((rect, obb_thick)) = oriented_footprint_from_mesh(&world_mat, &mesh)
+            {
+                let thick = slab_explicit_thick.unwrap_or(obb_thick.max(0.05));
+                (
+                    polygon_to_curves(&rect),
+                    rect,
+                    Vec::new(),
+                    Vec::new(),
+                    thick,
+                )
+            } else if let Some((mn, mx)) = bbox {
+                let rect = vec![
+                    [mn[0], mn[1]],
+                    [mx[0], mn[1]],
+                    [mx[0], mx[1]],
+                    [mn[0], mx[1]],
+                ];
+                let thick = slab_explicit_thick.unwrap_or((mx[2] - mn[2]).max(0.2));
+                (
+                    polygon_to_curves(&rect),
+                    rect,
+                    Vec::new(),
+                    Vec::new(),
+                    thick,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    slab_explicit_thick.unwrap_or(0.2),
+                )
+            };
+
+        // Also include vertical `IfcOpeningElement` voids cutting this slab, and rebuild
+        // the slab 3D mesh with those holes punched out so voids appear in 3D as well.
+        let mut added_slab_void = false;
         if let Some(void_ids) = wall_to_openings.get(&slab_ent.id) {
             for &vid in void_ids {
                 architectural_step_ids.insert(vid);
@@ -1182,9 +1296,32 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                     if let Some((vprof, _, _)) =
                         extract_primary_extrusion(graph, vent, &vmat, &units)
                     {
-                        holes.push(vprof.outer_curves);
+                        if vprof.outer.len() >= 3 {
+                            hole_pts_2d.push(vprof.outer);
+                            holes.push(vprof.outer_curves);
+                            added_slab_void = true;
+                        }
                     }
                 }
+            }
+        }
+        if added_slab_void && outer_pts_2d.len() >= 3 {
+            let z_min = bbox
+                .map(|(mn, _)| mn[2])
+                .unwrap_or(storey_elev - thickness_m);
+            let prof_with_holes = Profile2D {
+                outer: std::mem::take(&mut outer_pts_2d),
+                holes: hole_pts_2d,
+                outer_curves: outline.clone(),
+                hole_curves: holes.clone(),
+            };
+            let cut_mesh = extrude_profile_to_mesh(
+                &prof_with_holes,
+                [0.0, 0.0, thickness_m],
+                &Mat4::from_translation([0.0, 0.0, z_min]),
+            );
+            if !cut_mesh.is_empty() {
+                mesh = cut_mesh;
             }
         }
 
@@ -1268,15 +1405,27 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             _ => RoofForm::Complex,
         };
 
+        let roof_explicit_thick = prop_idx
+            .get_material_layer_info(roof_ent.id)
+            .map(|m| m.total_thickness_m)
+            .or_else(|| prop_idx.get_quantity(roof_ent.id, "WIDTH"))
+            .or_else(|| prop_idx.get_quantity(roof_ent.id, "DEPTH"))
+            .or_else(|| prop_idx.get_quantity(roof_ent.id, "THICKNESS"))
+            .filter(|&t| t > 0.01);
+
         let (outline, thickness_m) = if let Some((prof, _, depth)) =
             extract_primary_extrusion(graph, roof_ent, &world_mat, &units)
         {
-            (prof.outer_curves, depth)
+            (prof.outer_curves, roof_explicit_thick.unwrap_or(depth))
         } else if let Some((outer_pts, _)) = extract_horizontal_footprint_with_holes(&roof_mesh) {
-            let thick = bbox
-                .map(|(mn, mx)| (mx[2] - mn[2]).clamp(0.15, 0.4))
+            let thick = roof_explicit_thick
+                .or_else(|| bbox.map(|(mn, mx)| (mx[2] - mn[2]).clamp(0.15, 0.4)))
                 .unwrap_or(0.25);
             (polygon_to_curves(&outer_pts), thick)
+        } else if let Some((rect, obb_thick)) = oriented_footprint_from_mesh(&world_mat, &roof_mesh)
+        {
+            let thick = roof_explicit_thick.unwrap_or(obb_thick.clamp(0.15, 0.4));
+            (polygon_to_curves(&rect), thick)
         } else if let Some((mn, mx)) = bbox {
             let rect = vec![
                 [mn[0], mn[1]],
@@ -1284,9 +1433,10 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
                 [mx[0], mx[1]],
                 [mn[0], mx[1]],
             ];
-            (polygon_to_curves(&rect), (mx[2] - mn[2]).clamp(0.15, 0.4))
+            let thick = roof_explicit_thick.unwrap_or((mx[2] - mn[2]).clamp(0.15, 0.4));
+            (polygon_to_curves(&rect), thick)
         } else {
-            (Vec::new(), 0.25)
+            (Vec::new(), roof_explicit_thick.unwrap_or(0.25))
         };
 
         let pitch = prop_idx
@@ -1567,16 +1717,48 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             .unwrap_or_else(|| world_mat.translation()[2]);
         let storey_uuid = resolve_element_storey(sp_ent.id, z_min);
 
+        let qto_space_h = prop_idx
+            .get_quantity(sp_ent.id, "HEIGHT")
+            .or_else(|| prop_idx.get_quantity(sp_ent.id, "FINISHCEILINGHEIGHT"))
+            .or_else(|| prop_idx.get_quantity(sp_ent.id, "UNOBSTRUCTEDHEIGHT"))
+            .filter(|&h| h > 0.5);
+
         let ext_info = extract_primary_extrusion(graph, sp_ent, &world_mat, &units);
-        let (polygon, ceiling_val) = if let Some((prof, _, depth)) = ext_info {
+        let (polygon, hole_rings, ceiling_val) = if let Some((prof, _, depth)) = ext_info {
             let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
                 .unwrap_or((ValueSource::Import, Confidence::High));
-            (clean_ring_2d(&prof.outer), Val::new(depth, h_src, h_conf))
-        } else if let Some((outer_pts, _)) = extract_horizontal_footprint_with_holes(&sp_mesh) {
+            let h = qto_space_h.unwrap_or(depth);
+            (
+                clean_ring_2d(&prof.outer),
+                prof.holes
+                    .into_iter()
+                    .map(|hr| clean_ring_2d(&hr))
+                    .filter(|hr| hr.len() >= 3)
+                    .collect::<Vec<_>>(),
+                Val::new(h, h_src, h_conf),
+            )
+        } else if let Some((outer_pts, inner_holes)) =
+            extract_horizontal_footprint_with_holes(&sp_mesh)
+        {
             let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
                 .unwrap_or((ValueSource::Import, Confidence::Medium));
-            let h = bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(2.5)).unwrap_or(2.7);
-            (clean_ring_2d(&outer_pts), Val::new(h, h_src, h_conf))
+            let h = qto_space_h
+                .or_else(|| bbox.map(|(mn, mx)| (mx[2] - mn[2]).max(2.5)))
+                .unwrap_or(2.7);
+            (
+                clean_ring_2d(&outer_pts),
+                inner_holes
+                    .into_iter()
+                    .map(|hr| clean_ring_2d(&hr))
+                    .filter(|hr| hr.len() >= 3)
+                    .collect::<Vec<_>>(),
+                Val::new(h, h_src, h_conf),
+            )
+        } else if let Some((rect, obb_h)) = oriented_footprint_from_mesh(&world_mat, &sp_mesh) {
+            let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
+                .unwrap_or((ValueSource::Import, Confidence::Medium));
+            let h = qto_space_h.unwrap_or(obb_h.max(2.5));
+            (rect, Vec::new(), Val::new(h, h_src, h_conf))
         } else if let Some((mn, mx)) = bbox {
             let poly = vec![
                 [mn[0], mn[1]],
@@ -1586,15 +1768,18 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             ];
             let (h_src, h_conf) = read_source_height_provenance(&prop_idx, sp_ent.id)
                 .unwrap_or((ValueSource::Import, Confidence::Medium));
-            (poly, Val::new((mx[2] - mn[2]).max(2.5), h_src, h_conf))
+            let h = qto_space_h.unwrap_or((mx[2] - mn[2]).max(2.5));
+            (poly, Vec::new(), Val::new(h, h_src, h_conf))
         } else {
             (
                 Vec::new(),
-                Val::defaulted(2.7, "Space lacks 3D volume height"),
+                Vec::new(),
+                Val::defaulted(qto_space_h.unwrap_or(2.7), "Space lacks 3D volume height"),
             )
         };
 
-        let area_m2 = signed_area_2d(&polygon).abs();
+        let hole_area: f64 = hole_rings.iter().map(|h| signed_area_2d(h).abs()).sum();
+        let area_m2 = (signed_area_2d(&polygon).abs() - hole_area).max(0.0);
         let stated_area = prop_idx
             .get_quantity(sp_ent.id, "NETFLOORAREA")
             .or_else(|| prop_idx.get_quantity(sp_ent.id, "GROSSFLOORAREA"))
@@ -1867,8 +2052,16 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
 
     report.counts.kept_opaque = passthrough_all.len();
     report.counts.understood = graph.entities.len().saturating_sub(passthrough_all.len());
-    report.counts.approximated = usize::from(schema.is_ifc4x3());
-    report.counts.lost = 0;
+    report.counts.approximated = report
+        .items
+        .iter()
+        .filter(|i| i.status == ReportStatus::Approximated)
+        .count();
+    report.counts.lost = report
+        .items
+        .iter()
+        .filter(|i| i.status == ReportStatus::Lost)
+        .count();
 
     let pt_store = PassThroughStore {
         original_schema: raw_schema,
@@ -2121,11 +2314,47 @@ fn lock_for_wall_role(role: WallRole, source: ValueSource) -> Option<Lock> {
     }
 }
 
+/// Compute a 2D oriented rectangular footprint and Z thickness in the element's
+/// local placement frame (`world_mat` XY axes) before falling back to world-AABB.
+fn oriented_footprint_from_mesh(world_mat: &Mat4, mesh: &Mesh3D) -> Option<(Vec<[f64; 2]>, f64)> {
+    if mesh.positions.is_empty() {
+        return None;
+    }
+    let inv = world_mat.inverse();
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for &p in &mesh.positions {
+        let lp = inv.transform_point(p);
+        for k in 0..3 {
+            mn[k] = mn[k].min(lp[k]);
+            mx[k] = mx[k].max(lp[k]);
+        }
+    }
+    if !(mx[0] - mn[0] > 1e-4 && mx[1] - mn[1] > 1e-4) {
+        return None;
+    }
+    let corners_local = [
+        [mn[0], mn[1], mn[2]],
+        [mx[0], mn[1], mn[2]],
+        [mx[0], mx[1], mn[2]],
+        [mn[0], mx[1], mn[2]],
+    ];
+    let rect: Vec<[f64; 2]> = corners_local
+        .iter()
+        .map(|&c| {
+            let wp = world_mat.transform_point(c);
+            [wp[0], wp[1]]
+        })
+        .collect();
+    Some((rect, (mx[2] - mn[2]).max(0.05)))
+}
+
 fn derive_wall_axis_and_thickness(
     axis_opt: Option<&SampledCurve2D>,
     profile_opt: Option<&Profile2D>,
     raw_mesh: &Mesh3D,
     bbox: Option<([f64; 3], [f64; 3])>,
+    world_mat: &Mat4,
     prop_idx: &PropertyIndex,
     wall_id: u64,
 ) -> (Vec<Curve2>, Val<f64>) {
@@ -2199,6 +2428,52 @@ fn derive_wall_axis_and_thickness(
         let (t, reason) =
             explicit_thick.unwrap_or((face_thick, "Derived from vertical planar face pair"));
         return (curves, Val::imported(t).with_reason(reason));
+    }
+
+    // Prefer oriented bounding box in local placement frame over world AABB.
+    if !raw_mesh.positions.is_empty() {
+        let inv = world_mat.inverse();
+        let mut lmn = [f64::INFINITY; 3];
+        let mut lmx = [f64::NEG_INFINITY; 3];
+        for &p in &raw_mesh.positions {
+            let lp = inv.transform_point(p);
+            for k in 0..3 {
+                lmn[k] = lmn[k].min(lp[k]);
+                lmx[k] = lmx[k].max(lp[k]);
+            }
+        }
+        let lx = lmx[0] - lmn[0];
+        let ly = lmx[1] - lmn[1];
+        if lx > 1e-4 && ly > 1e-4 {
+            let (s_local, e_local, obb_thick) = if lx >= ly {
+                let mid_y = 0.5 * (lmn[1] + lmx[1]);
+                (
+                    [lmn[0], mid_y, lmn[2]],
+                    [lmx[0], mid_y, lmn[2]],
+                    ly.max(0.10),
+                )
+            } else {
+                let mid_x = 0.5 * (lmn[0] + lmx[0]);
+                (
+                    [mid_x, lmn[1], lmn[2]],
+                    [mid_x, lmx[1], lmn[2]],
+                    lx.max(0.10),
+                )
+            };
+            let sw = world_mat.transform_point(s_local);
+            let ew = world_mat.transform_point(e_local);
+            let (t, reason) = explicit_thick.unwrap_or((
+                obb_thick,
+                "Derived from local placement oriented bounding box",
+            ));
+            return (
+                vec![Curve2::Line {
+                    start: [sw[0], sw[1]],
+                    end: [ew[0], ew[1]],
+                }],
+                Val::imported(t).with_reason(reason),
+            );
+        }
     }
 
     if let Some((mn, mx)) = bbox {
@@ -3191,10 +3466,17 @@ fn classify_fixture_kind(
             "dining_table".to_string()
         };
     }
-    if ent.entity_type == "IFCSANITARYTERMINAL" {
-        return "sink".to_string();
+    // Preserve original IFC class and PredefinedType instead of collapsing to generic labels.
+    let ifc_class = ent.entity_type.to_ascii_lowercase();
+    let predef = [ent.arg(8), type_ent.and_then(|t| t.arg(8))]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_enum())
+        .find(|e| !e.is_empty() && !matches!(*e, "NOTDEFINED" | "USERDEFINED"));
+    match predef {
+        Some(p) => format!("{ifc_class}:{}", p.to_ascii_lowercase()),
+        None => ifc_class,
     }
-    "furniture".to_string()
 }
 
 fn normalize_storey_references(doc: &mut CanonicalDocument, storey_remap: &HashMap<Uuid, Uuid>) {

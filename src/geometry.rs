@@ -1669,11 +1669,14 @@ fn collect_boolean_clips_in_item(
             let op = ent.arg(0).and_then(|v| v.as_enum()).unwrap_or("DIFFERENCE");
             if op == "DIFFERENCE" {
                 if let Some(second_id) = ent.arg(2).and_then(|v| v.as_ref()) {
-                    if let Some(second) = graph.get(second_id) {
-                        if let Some(clip) = parse_halfspace_clip(graph, second, parent_mat, units) {
-                            out.push(clip);
-                        }
-                    }
+                    collect_difference_operand_clips(
+                        graph,
+                        second_id,
+                        parent_mat,
+                        units,
+                        depth + 1,
+                        out,
+                    );
                 }
             }
         }
@@ -1780,6 +1783,39 @@ fn parse_halfspace_clip(
     })
 }
 
+fn collect_difference_operand_clips(
+    graph: &StepGraph,
+    operand_id: u64,
+    parent_mat: &Mat4,
+    units: &UnitContext,
+    depth: usize,
+    out: &mut Vec<HalfSpaceClip>,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Some(op_ent) = graph.get(operand_id) else {
+        return;
+    };
+    if let Some(clip) = parse_halfspace_clip(graph, op_ent, parent_mat, units) {
+        out.push(clip);
+        return;
+    }
+    // Descend nested `IfcBooleanResult` UNION operands: A - (H1 U H2) = (A - H1) - H2.
+    if matches!(
+        op_ent.entity_type.as_str(),
+        "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT"
+    ) && op_ent.arg(0).and_then(|v| v.as_enum()) == Some("UNION")
+    {
+        if let Some(a) = op_ent.arg(1).and_then(|v| v.as_ref()) {
+            collect_difference_operand_clips(graph, a, parent_mat, units, depth + 1, out);
+        }
+        if let Some(b) = op_ent.arg(2).and_then(|v| v.as_ref()) {
+            collect_difference_operand_clips(graph, b, parent_mat, units, depth + 1, out);
+        }
+    }
+}
+
 fn tessellate_boolean_result(
     graph: &StepGraph,
     ent: &StepEntity,
@@ -1787,16 +1823,16 @@ fn tessellate_boolean_result(
     units: &UnitContext,
     depth: usize,
 ) -> Mesh3D {
+    if depth > 16 {
+        return Mesh3D::default();
+    }
     // IfcBooleanResult / IfcBooleanClippingResult(Operator(0), FirstOperand(1), SecondOperand(2))
     let op = ent.arg(0).and_then(|v| v.as_enum()).unwrap_or("DIFFERENCE");
     let Some(first_id) = ent.arg(1).and_then(|v| v.as_ref()) else {
         return Mesh3D::default();
     };
-    let first_mesh = evaluate_representation_item(graph, first_id, parent_mat, units, depth + 1);
-    if op != "DIFFERENCE" || first_mesh.is_empty() {
-        return first_mesh;
-    }
-
+    let mut first_mesh =
+        evaluate_representation_item(graph, first_id, parent_mat, units, depth + 1);
     let Some(second_id) = ent.arg(2).and_then(|v| v.as_ref()) else {
         return first_mesh;
     };
@@ -1804,15 +1840,166 @@ fn tessellate_boolean_result(
         return first_mesh;
     };
 
-    match parse_halfspace_clip(graph, second, parent_mat, units) {
-        Some(clip) => clip_mesh_by_halfspace(
+    match op {
+        "UNION" => {
+            let second_mesh =
+                evaluate_representation_item(graph, second_id, parent_mat, units, depth + 1);
+            if !second_mesh.is_empty() {
+                first_mesh.append(&second_mesh);
+            }
+            first_mesh
+        }
+        "INTERSECTION" => {
+            if let Some(clip) = parse_halfspace_clip(graph, second, parent_mat, units) {
+                clip_mesh_by_halfspace(
+                    &first_mesh,
+                    clip.plane_origin,
+                    scale3(clip.keep_normal, -1.0),
+                    clip.polygonal_bound.as_ref(),
+                )
+            } else if matches!(
+                second.entity_type.as_str(),
+                "IFCBOOLEANRESULT" | "IFCBOOLEANCLIPPINGRESULT"
+            ) {
+                let mut sub_clips = Vec::new();
+                collect_difference_operand_clips(
+                    graph,
+                    second_id,
+                    parent_mat,
+                    units,
+                    depth + 1,
+                    &mut sub_clips,
+                );
+                let mut m = first_mesh;
+                for clip in &sub_clips {
+                    m = clip_mesh_by_halfspace(
+                        &m,
+                        clip.plane_origin,
+                        scale3(clip.keep_normal, -1.0),
+                        clip.polygonal_bound.as_ref(),
+                    );
+                }
+                m
+            } else {
+                first_mesh
+            }
+        }
+        _ => {
+            if first_mesh.is_empty() {
+                return first_mesh;
+            }
+            apply_difference_operand(graph, first_mesh, second, parent_mat, units, depth + 1)
+        }
+    }
+}
+
+fn apply_difference_operand(
+    graph: &StepGraph,
+    first_mesh: Mesh3D,
+    second: &StepEntity,
+    parent_mat: &Mat4,
+    units: &UnitContext,
+    depth: usize,
+) -> Mesh3D {
+    if depth > 16 {
+        return first_mesh;
+    }
+    if let Some(clip) = parse_halfspace_clip(graph, second, parent_mat, units) {
+        return clip_mesh_by_halfspace(
             &first_mesh,
             clip.plane_origin,
             clip.keep_normal,
             clip.polygonal_bound.as_ref(),
-        ),
-        None => first_mesh,
+        );
     }
+    // Nested boolean operand descent.
+    if matches!(
+        second.entity_type.as_str(),
+        "IFCBOOLEANRESULT" | "IFCBOOLEANCLIPPINGRESULT"
+    ) {
+        let sub_op = second
+            .arg(0)
+            .and_then(|v| v.as_enum())
+            .unwrap_or("DIFFERENCE");
+        let sub_first = second
+            .arg(1)
+            .and_then(|v| v.as_ref())
+            .and_then(|id| graph.get(id));
+        let sub_second = second
+            .arg(2)
+            .and_then(|v| v.as_ref())
+            .and_then(|id| graph.get(id));
+        match (sub_op, sub_first, sub_second) {
+            // A - (S1 U S2) = (A - S1) - S2
+            ("UNION", Some(s1), Some(s2)) => {
+                let after_s1 =
+                    apply_difference_operand(graph, first_mesh, s1, parent_mat, units, depth + 1);
+                return apply_difference_operand(graph, after_s1, s2, parent_mat, units, depth + 1);
+            }
+            // A - (H1 - H2) = (A - H1) U (A ∩ H2) when H1, H2 are halfspaces.
+            ("DIFFERENCE", Some(s1), Some(s2)) => {
+                if let (Some(c1), Some(c2)) = (
+                    parse_halfspace_clip(graph, s1, parent_mat, units),
+                    parse_halfspace_clip(graph, s2, parent_mat, units),
+                ) {
+                    let mut keep_outside_h1 = clip_mesh_by_halfspace(
+                        &first_mesh,
+                        c1.plane_origin,
+                        c1.keep_normal,
+                        c1.polygonal_bound.as_ref(),
+                    );
+                    let keep_inside_h2 = clip_mesh_by_halfspace(
+                        &first_mesh,
+                        c2.plane_origin,
+                        scale3(c2.keep_normal, -1.0),
+                        c2.polygonal_bound.as_ref(),
+                    );
+                    keep_outside_h1.append(&keep_inside_h2);
+                    return keep_outside_h1;
+                }
+                // Fallback: descend operand as an evaluated solid difference.
+                return apply_difference_operand(
+                    graph,
+                    first_mesh,
+                    s1,
+                    parent_mat,
+                    units,
+                    depth + 1,
+                );
+            }
+            // A - (H1 ∩ H2) = (A - H1) U (A - H2) — exact union for halfspaces,
+            // approximated only when non-halfspace operands occur.
+            ("INTERSECTION", Some(s1), Some(s2)) => {
+                if let (Some(c1), Some(c2)) = (
+                    parse_halfspace_clip(graph, s1, parent_mat, units),
+                    parse_halfspace_clip(graph, s2, parent_mat, units),
+                ) {
+                    let mut outside_h1 = clip_mesh_by_halfspace(
+                        &first_mesh,
+                        c1.plane_origin,
+                        c1.keep_normal,
+                        c1.polygonal_bound.as_ref(),
+                    );
+                    let h1_inside = clip_mesh_by_halfspace(
+                        &first_mesh,
+                        c1.plane_origin,
+                        scale3(c1.keep_normal, -1.0),
+                        c1.polygonal_bound.as_ref(),
+                    );
+                    let inside_h1_outside_h2 = clip_mesh_by_halfspace(
+                        &h1_inside,
+                        c2.plane_origin,
+                        c2.keep_normal,
+                        c2.polygonal_bound.as_ref(),
+                    );
+                    outside_h1.append(&inside_h1_outside_h2);
+                    return outside_h1;
+                }
+            }
+            _ => {}
+        }
+    }
+    first_mesh
 }
 
 /// Clip a 3D triangle mesh against the half-space `{ P : dot(P - plane_pt, keep_normal) >= 0 }`,

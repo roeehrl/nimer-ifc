@@ -2106,3 +2106,186 @@ END-ISO-10303-21;
         "PCA railing centerline must preserve 1.37° angle (not AABB diagonal), got {rl_ang}°"
     );
 }
+
+#[test]
+fn non_halfspace_bool_space_hole_slab_void_and_fixture_class() {
+    let ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('regression.ifc','2026-12-30T00:00:00',(''),(''),'nimer-ifc','nimer-ifc','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCORGANIZATION($,'Org',$,$,$);
+#2=IFCAPPLICATION(#1,'1.0','App','App');
+#3=IFCPERSON($,'User',$,$,$,$,$,$);
+#4=IFCPERSONANDORGANIZATION(#3,#1,$);
+#5=IFCOWNERHISTORY(#4,#2,$,.NOCHANGE.,$,$,$,0);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#7=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#8=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#9=IFCUNITASSIGNMENT((#6,#7,#8));
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCDIRECTION((0.,0.,1.));
+#12=IFCDIRECTION((1.,0.,0.));
+#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);
+#14=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#13,$);
+#15=IFCPROJECT('1000000000000000000001',#5,'Proj',$,$,$,$,(#14),#9);
+#16=IFCLOCALPLACEMENT($,#13);
+#17=IFCSITE('1000000000000000000002',#5,'Site',$,$,#16,$,$,.ELEMENT.,$,$,$,$,$);
+#18=IFCLOCALPLACEMENT(#16,#13);
+#19=IFCBUILDING('1000000000000000000003',#5,'Bldg',$,$,#18,$,$,.ELEMENT.,$,$,$);
+#20=IFCLOCALPLACEMENT(#18,#13);
+#21=IFCBUILDINGSTOREY('1000000000000000000004',#5,'L0',$,$,#20,$,$,.ELEMENT.,0.);
+#22=IFCRELAGGREGATES('1000000000000000000005',#5,$,$,#15,(#17));
+#23=IFCRELAGGREGATES('1000000000000000000006',#5,$,$,#17,(#19));
+#24=IFCRELAGGREGATES('1000000000000000000007',#5,$,$,#19,(#21));
+
+#30=IFCCARTESIANPOINT((0.,0.));
+#31=IFCCARTESIANPOINT((6.,0.));
+#32=IFCCARTESIANPOINT((6.,0.2));
+#33=IFCCARTESIANPOINT((0.,0.2));
+#34=IFCPOLYLINE((#30,#31,#32,#33,#30));
+#35=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#34);
+#36=IFCEXTRUDEDAREASOLID(#35,#13,#11,3.);
+#37=IFCCARTESIANPOINT((2.,0.,0.));
+#38=IFCAXIS2PLACEMENT3D(#37,#11,#12);
+#39=IFCRECTANGLEPROFILEDEF(.AREA.,$,#38,1.,0.4);
+#40=IFCEXTRUDEDAREASOLID(#39,#13,#11,2.);
+#41=IFCBOOLEANRESULT(.DIFFERENCE.,#36,#40);
+#42=IFCSHAPEREPRESENTATION(#14,'Body','CSG',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#44=IFCLOCALPLACEMENT(#20,#13);
+#45=IFCWALL('1000000000000000000008',#5,'W_BOOL',$,$,#44,#43,$,.SOLIDWALL.);
+#50=IFCCARTESIANPOINT((2.,-0.1,0.));
+#51=IFCAXIS2PLACEMENT3D(#50,#11,#12);
+#52=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.4);
+#53=IFCEXTRUDEDAREASOLID(#52,#13,#11,2.1);
+#54=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#53));
+#55=IFCPRODUCTDEFINITIONSHAPE($,$,(#54));
+#56=IFCLOCALPLACEMENT(#44,#51);
+#57=IFCOPENINGELEMENT('1000000000000000000009',#5,'OP1',$,$,#56,#55,$,.OPENING.);
+#58=IFCRELVOIDSELEMENT('1000000000000000000010',#5,$,$,#45,#57);
+
+#60=IFCCARTESIANPOINT((0.,0.));
+#61=IFCCARTESIANPOINT((6.,0.));
+#62=IFCCARTESIANPOINT((6.,5.));
+#63=IFCCARTESIANPOINT((0.,5.));
+#64=IFCPOLYLINE((#60,#61,#62,#63,#60));
+#65=IFCCARTESIANPOINT((2.,2.));
+#66=IFCCARTESIANPOINT((4.,2.));
+#67=IFCCARTESIANPOINT((4.,3.));
+#68=IFCCARTESIANPOINT((2.,3.));
+#69=IFCPOLYLINE((#65,#66,#67,#68,#65));
+#70=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#64,(#69));
+#71=IFCEXTRUDEDAREASOLID(#70,#13,#11,2.8);
+#72=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#71));
+#73=IFCPRODUCTDEFINITIONSHAPE($,$,(#72));
+#74=IFCLOCALPLACEMENT(#20,#13);
+#75=IFCSPACE('1000000000000000000011',#5,'S1',$,$,#74,#73,'Atrium',.ELEMENT.,$,$);
+#76=IFCRELAGGREGATES('1000000000000000000012',#5,$,$,#21,(#75));
+
+#80=IFCEXTRUDEDAREASOLID(#35,#13,#11,0.2);
+#81=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,4.);
+#82=IFCCARTESIANPOINT((3.,2.,-0.2));
+#83=IFCAXIS2PLACEMENT3D(#82,#11,#12);
+#84=IFCEXTRUDEDAREASOLID(#81,#13,#11,0.2);
+#85=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#84));
+#86=IFCPRODUCTDEFINITIONSHAPE($,$,(#85));
+#87=IFCLOCALPLACEMENT(#20,#83);
+#88=IFCSLAB('1000000000000000000013',#5,'SL1',$,$,#87,#86,$,.FLOOR.);
+#89=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+#90=IFCCARTESIANPOINT((3.,2.,-0.3));
+#91=IFCAXIS2PLACEMENT3D(#90,#11,#12);
+#92=IFCEXTRUDEDAREASOLID(#89,#13,#11,0.5);
+#93=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#92));
+#94=IFCPRODUCTDEFINITIONSHAPE($,$,(#93));
+#95=IFCLOCALPLACEMENT(#20,#91);
+#96=IFCOPENINGELEMENT('1000000000000000000014',#5,'SL_VOID',$,$,#95,#94,$,.OPENING.);
+#97=IFCRELVOIDSELEMENT('1000000000000000000015',#5,$,$,#88,#96);
+
+#100=IFCSANITARYTERMINAL('1000000000000000000016',#5,'OBJ1',$,$,#44,$,$,.CISTERN.);
+#101=IFCFURNISHINGELEMENT('1000000000000000000017',#5,'OBJ2',$,$,#44,$,$,$);
+#102=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000018',#5,$,$,(#45,#88,#100,#101),#21);
+
+#110=IFCCARTESIANPOINT((0.,0.,2.5));
+#111=IFCAXIS2PLACEMENT3D(#110,#11,#12);
+#112=IFCPLANE(#111);
+#113=IFCHALFSPACESOLID(#112,.F.);
+#114=IFCCARTESIANPOINT((0.,0.,2.0));
+#115=IFCAXIS2PLACEMENT3D(#114,#11,#12);
+#116=IFCPLANE(#115);
+#117=IFCHALFSPACESOLID(#116,.F.);
+#118=IFCBOOLEANRESULT(.UNION.,#113,#117);
+#119=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#36,#118);
+#120=IFCSHAPEREPRESENTATION(#14,'Body','CSG',(#119));
+#121=IFCPRODUCTDEFINITIONSHAPE($,$,(#120));
+#122=IFCWALL('1000000000000000000019',#5,'W_NESTED',$,$,#44,#121,$,.SOLIDWALL.);
+#123=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000020',#5,$,$,(#122),#21);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+
+    let mapped = nimer_ifc::read_ifc_with_meshes(ifc).expect("read regression ifc");
+    // 1. Non-halfspace boolean wall cuts opening and reports Approximated.
+    assert!(
+        mapped.report.counts.approximated >= 1,
+        "expected Approximated report item for non-halfspace boolean operand, got {:?}",
+        mapped.report.counts
+    );
+    let w_bool = mapped
+        .document
+        .building
+        .walls
+        .iter()
+        .find(|w| w.label == "W_BOOL")
+        .unwrap();
+    let w_bool_mesh = mapped.meshes.get(&w_bool.id).expect("wall mesh");
+    assert!(!w_bool_mesh.is_empty());
+    // 2. Nested IfcBooleanResult A - (H1 U H2) clips down to z <= 2.0 m.
+    let w_nested = mapped
+        .document
+        .building
+        .walls
+        .iter()
+        .find(|w| w.label == "W_NESTED")
+        .unwrap();
+    let (_, nmx) = mapped.meshes[&w_nested.id].bbox().unwrap();
+    assert!(
+        nmx[2] <= 2.01,
+        "nested boolean union clip must cut wall to z<=2.0, got {}",
+        nmx[2]
+    );
+    // 3. Space area subtracts inner hole (6*5 - 2*1 = 28.0 m²).
+    let sp = &mapped.document.building.spaces[0];
+    assert!(
+        (sp.area_m2 - 28.0).abs() < 1e-2,
+        "space area must subtract inner hole loop (expected 28.0, got {})",
+        sp.area_m2
+    );
+    // 4. Slab void punches hole into slab mesh (more triangles than unholed 12-tri box).
+    let sl = &mapped.document.building.slabs[0];
+    assert_eq!(sl.holes.len(), 1);
+    assert!(
+        mapped.meshes[&sl.id].indices.len() > 12,
+        "slab void must be cut into slab 3D mesh, got {} tris",
+        mapped.meshes[&sl.id].indices.len()
+    );
+    // 5. Generic fixtures preserve IFC class / PredefinedType instead of "furniture"/"sink".
+    let obj1 = mapped
+        .document
+        .building
+        .fixtures
+        .iter()
+        .find(|f| f.label == "OBJ1")
+        .unwrap();
+    let obj2 = mapped
+        .document
+        .building
+        .fixtures
+        .iter()
+        .find(|f| f.label == "OBJ2")
+        .unwrap();
+    assert_eq!(obj1.kind, "ifcsanitaryterminal:cistern");
+    assert_eq!(obj2.kind, "ifcfurnishingelement");
+}
