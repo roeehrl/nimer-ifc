@@ -633,7 +633,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
     }
     architectural_step_ids.extend(&prop_idx.consumed_pset_ids);
 
-    // 2. Walls (`IfcWall`, `IfcWallStandardCase`, `IfcWallElementedCase`)
+    // 2. Walls (`IfcWall`, `IfcWallStandardCase`, `IfcWallElementedCase`, `IfcCurtainWall`)
     let mut wall_step_to_uuid: HashMap<u64, Uuid> = HashMap::new();
     let mut wall_step_to_index: HashMap<u64, usize> = HashMap::new();
     let mut wall_raw_meshes: HashMap<Uuid, (Mesh3D, Option<f64>, Vec<HalfSpaceClip>, bool)> =
@@ -642,13 +642,33 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
     for wall_ent in graph.entities.values().filter(|e| {
         matches!(
             e.entity_type.as_str(),
-            "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCWALLELEMENTEDCASE"
+            "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCWALLELEMENTEDCASE" | "IFCCURTAINWALL"
         )
     }) {
+        let is_curtain_wall = wall_ent.entity_type == "IFCCURTAINWALL";
         architectural_step_ids.insert(wall_ent.id);
         let (wall_uuid, ifc_guid) = alloc_entity_uuid(&mut used_uuids, wall_ent);
         let world_mat = element_world_mat(graph, wall_ent, &units, rebase_vec);
-        let raw_mesh = extract_product_mesh(graph, wall_ent, &world_mat, &units);
+        let mut raw_mesh = extract_product_mesh(graph, wall_ent, &world_mat, &units);
+        if is_curtain_wall {
+            // Curtain wall geometry commonly lives on aggregated `IfcPlate` / `IfcMember` children.
+            let mut stack: Vec<u64> = agg_children.get(&wall_ent.id).cloned().unwrap_or_default();
+            let mut visited: HashSet<u64> = HashSet::new();
+            while let Some(child_id) = stack.pop() {
+                if !visited.insert(child_id) {
+                    continue;
+                }
+                if let Some(child_ent) = graph.get(child_id) {
+                    architectural_step_ids.insert(child_ent.id);
+                    let child_mat = element_world_mat(graph, child_ent, &units, rebase_vec);
+                    let child_mesh = extract_product_mesh(graph, child_ent, &child_mat, &units);
+                    raw_mesh.append(&child_mesh);
+                }
+                if let Some(grandchildren) = agg_children.get(&child_id) {
+                    stack.extend(grandchildren.iter().copied());
+                }
+            }
+        }
         let bbox = raw_mesh.bbox();
         let z_min = bbox
             .map(|(mn, _)| mn[2])
@@ -670,6 +690,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             &world_mat,
             &prop_idx,
             wall_ent.id,
+            is_curtain_wall,
         );
 
         let (src_h_src, src_h_conf) = read_source_height_provenance(&prop_idx, wall_ent.id)
@@ -701,13 +722,22 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let base_rel = z_min - storey_elev;
         let base_val = Val::new(base_rel, src_h_src, src_h_conf);
 
-        // `IsExternal` from `Pset_WallCommon`
-        let exterior_val = if let Some(ext_bool) = prop_idx
-            .get_prop(wall_ent.id, "Pset_WallCommon", "IsExternal")
-            .and_then(|v| v.as_bool())
-        {
+        // `IsExternal` from `Pset_WallCommon` (or `Pset_CurtainWallCommon` for curtain walls)
+        let ext_prop = if is_curtain_wall {
+            prop_idx
+                .get_prop(wall_ent.id, "Pset_CurtainWallCommon", "IsExternal")
+                .or_else(|| prop_idx.get_prop(wall_ent.id, "Pset_WallCommon", "IsExternal"))
+        } else {
+            prop_idx.get_prop(wall_ent.id, "Pset_WallCommon", "IsExternal")
+        };
+        let exterior_val = if let Some(ext_bool) = ext_prop.and_then(|v| v.as_bool()) {
+            let pset_label = if is_curtain_wall {
+                "Pset_CurtainWallCommon"
+            } else {
+                "Pset_WallCommon"
+            };
             Val::new(ext_bool, ValueSource::Import, Confidence::High).with_reason(format!(
-                "Pset_WallCommon.IsExternal = .{}.",
+                "{pset_label}.IsExternal = .{}.",
                 if ext_bool { "T" } else { "F" }
             ))
         } else {
@@ -1889,6 +1919,12 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
         let t = world_mat.translation();
         let z_min = bbox.map(|(mn, _)| mn[2]).unwrap_or(t[2]);
         let storey_uuid = resolve_element_storey(fix_ent.id, z_min);
+        let storey_elev = storey_elev_by_uuid
+            .get(&storey_uuid)
+            .copied()
+            .unwrap_or(0.0);
+        let raw_sill = z_min - storey_elev;
+        let sill_m = if raw_sill.abs() < 1e-6 { 0.0 } else { raw_sill };
 
         let (center, width, depth, height, rotation_rad) =
             compute_oriented_fixture_box(&world_mat, &mesh);
@@ -1936,6 +1972,7 @@ pub fn map_step_graph(graph: &StepGraph) -> MappedIfc {
             depth,
             height,
             rotation_rad,
+            sill_m,
             refs: vec![EntityRefRecord::from_ifc(fix_ent.id, ifc_guid)],
             lock,
         });
@@ -2199,6 +2236,14 @@ fn classify_wall_role(
         );
     }
 
+    if wall_ent.entity_type == "IFCCURTAINWALL" {
+        return (
+            Val::new(WallRole::Curtain, ValueSource::Import, Confidence::High)
+                .with_reason("Entity type is IfcCurtainWall"),
+            None,
+        );
+    }
+
     // 1b. Israeli shelter / blast wall name heuristic (when Pset_WallCommon lacks LoadBearing)
     let wall_label = format!(
         "{} {} {}",
@@ -2310,7 +2355,7 @@ fn lock_for_wall_role(role: WallRole, source: ValueSource) -> Option<Lock> {
             source,
             unlocked: None,
         }),
-        WallRole::Partition | WallRole::Unknown => None,
+        WallRole::Partition | WallRole::Curtain | WallRole::Unknown => None,
     }
 }
 
@@ -2349,6 +2394,7 @@ fn oriented_footprint_from_mesh(world_mat: &Mat4, mesh: &Mesh3D) -> Option<(Vec<
     Some((rect, (mx[2] - mn[2]).max(0.05)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_wall_axis_and_thickness(
     axis_opt: Option<&SampledCurve2D>,
     profile_opt: Option<&Profile2D>,
@@ -2357,6 +2403,7 @@ fn derive_wall_axis_and_thickness(
     world_mat: &Mat4,
     prop_idx: &PropertyIndex,
     wall_id: u64,
+    is_curtain_wall: bool,
 ) -> (Vec<Curve2>, Val<f64>) {
     let mat_info = prop_idx.get_material_layer_info(wall_id);
     let qto_width = prop_idx
@@ -2364,11 +2411,12 @@ fn derive_wall_axis_and_thickness(
         .filter(|&w| w > 0.01);
 
     let prof_axis_and_thick = profile_opt.and_then(derive_principal_axis_from_profile);
-    let face_axis_and_thick = if axis_opt.is_none() && prof_axis_and_thick.is_none() {
-        derive_wall_axis_from_vertical_faces(raw_mesh)
-    } else {
-        None
-    };
+    let face_axis_and_thick =
+        if axis_opt.is_none() && prof_axis_and_thick.is_none() && !is_curtain_wall {
+            derive_wall_axis_from_vertical_faces(raw_mesh)
+        } else {
+            None
+        };
 
     // Thickness precedence:
     // 1. `IfcMaterialLayerSetUsage` / `IfcMaterialLayerSet` total layer thickness

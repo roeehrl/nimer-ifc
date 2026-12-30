@@ -465,6 +465,7 @@ pub enum WallRole {
     LoadBearing,
     ShaftOrCore,
     ProtectedRoom,
+    Curtain,
     Unknown,
 }
 
@@ -475,6 +476,7 @@ impl WallRole {
             WallRole::LoadBearing => "load_bearing",
             WallRole::ShaftOrCore => "shaft_or_core",
             WallRole::ProtectedRoom => "protected_room",
+            WallRole::Curtain => "curtain",
             WallRole::Unknown => "unknown",
         }
     }
@@ -485,6 +487,7 @@ impl WallRole {
             "load_bearing" => WallRole::LoadBearing,
             "shaft_or_core" => WallRole::ShaftOrCore,
             "protected_room" => WallRole::ProtectedRoom,
+            "curtain" => WallRole::Curtain,
             _ => WallRole::Unknown,
         }
     }
@@ -687,6 +690,9 @@ pub struct Fixture {
     pub depth: f64,
     pub height: f64,
     pub rotation_rad: f64,
+    /// Height of fixture bottom (`z_min`) relative to its host storey elevation (metres).
+    #[serde(default)]
+    pub sill_m: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<EntityRefRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

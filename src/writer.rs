@@ -562,46 +562,64 @@ pub fn write_ifc_with_options(
             "IFCPRODUCTDEFINITIONSHAPE($,$,(#{axis_rep},#{body_rep}))"
         ));
 
-        let predef = match wall.role.value {
-            WallRole::Partition => ".PARTITIONING.",
-            WallRole::LoadBearing => ".SHEAR.",
-            _ => ".STANDARD.",
-        };
-        sb.put(
-            wall_step_id,
-            format!(
-                "IFCWALL({0},$,{1},$,$,#{w_placement},#{prod_shape},$,{predef})",
-                encode_step_string(&wall_guid),
-                encode_step_string(&wall.label)
-            ),
-        );
-
-        // `Pset_WallCommon` (`IsExternal`, `LoadBearing`)
+        // `Pset_WallCommon` / `Pset_CurtainWallCommon` (`IsExternal`, `LoadBearing`)
         let is_ext_tf = if wall.exterior.value { ".T." } else { ".F." };
         let p_ext = sb.add(format!(
             "IFCPROPERTYSINGLEVALUE('IsExternal',$,IFCBOOLEAN({is_ext_tf}),$)"
         ));
         let mut wall_common_props = vec![p_ext];
-        match wall.role.value {
-            WallRole::LoadBearing | WallRole::ProtectedRoom => {
-                wall_common_props.push(
-                    sb.add("IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.T.),$)".to_string()),
-                );
+        if wall.role.value == WallRole::Curtain {
+            sb.put(
+                wall_step_id,
+                format!(
+                    "IFCCURTAINWALL({0},$,{1},$,$,#{w_placement},#{prod_shape},$,.NOTDEFINED.)",
+                    encode_step_string(&wall_guid),
+                    encode_step_string(&wall.label)
+                ),
+            );
+            attach_pset(
+                &mut sb,
+                wall_step_id,
+                "Pset_CurtainWallCommon",
+                &wall_common_props,
+                &format!("pset-curtainwallcommon-{}", wall.id),
+            );
+        } else {
+            let predef = match wall.role.value {
+                WallRole::Partition => ".PARTITIONING.",
+                WallRole::LoadBearing => ".SHEAR.",
+                _ => ".STANDARD.",
+            };
+            sb.put(
+                wall_step_id,
+                format!(
+                    "IFCWALL({0},$,{1},$,$,#{w_placement},#{prod_shape},$,{predef})",
+                    encode_step_string(&wall_guid),
+                    encode_step_string(&wall.label)
+                ),
+            );
+
+            match wall.role.value {
+                WallRole::LoadBearing | WallRole::ProtectedRoom => {
+                    wall_common_props.push(sb.add(
+                        "IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.T.),$)".to_string(),
+                    ));
+                }
+                WallRole::Partition => {
+                    wall_common_props.push(sb.add(
+                        "IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.F.),$)".to_string(),
+                    ));
+                }
+                _ => {}
             }
-            WallRole::Partition => {
-                wall_common_props.push(
-                    sb.add("IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.F.),$)".to_string()),
-                );
-            }
-            _ => {}
+            attach_pset(
+                &mut sb,
+                wall_step_id,
+                "Pset_WallCommon",
+                &wall_common_props,
+                &format!("pset-wallcommon-{}", wall.id),
+            );
         }
-        attach_pset(
-            &mut sb,
-            wall_step_id,
-            "Pset_WallCommon",
-            &wall_common_props,
-            &format!("pset-wallcommon-{}", wall.id),
-        );
 
         // Attach provenance property set
         write_source_pset(

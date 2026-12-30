@@ -2289,3 +2289,97 @@ END-ISO-10303-21;
     assert_eq!(obj1.kind, "ifcsanitaryterminal:cistern");
     assert_eq!(obj2.kind, "ifcfurnishingelement");
 }
+
+#[test]
+fn v033_curtain_wall_aggregation_and_fixture_sill_elevation() {
+    let ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+FILE_NAME('curtain_and_upper_cabinet.ifc','2026-12-30T00:00:00',(''),(''),'nimer-ifc','nimer-ifc','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPERSON($,'Arch',$,$,$,$,$,$);
+#2=IFCORGANIZATION($,'Studio',$,$,$);
+#3=IFCPERSONANDORGANIZATION(#1,#2,$);
+#4=IFCAPPLICATION(#2,'1.0','NimerTest','NT');
+#5=IFCOWNERHISTORY(#3,#4,$,.NOCHANGE.,$,$,$,0);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#7=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#8=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#9=IFCUNITASSIGNMENT((#6,#7,#8));
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCDIRECTION((0.,0.,1.));
+#12=IFCDIRECTION((1.,0.,0.));
+#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);
+#14=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#13,$);
+#15=IFCLOCALPLACEMENT($,#13);
+#16=IFCPROJECT('1000000000000000000101',#5,'P',$,$,$,$,(#14),#9);
+#17=IFCSITE('1000000000000000000102',#5,'S',$,$,#15,$,$,.ELEMENT.,$,$,$,$,$);
+#18=IFCRELAGGREGATES('1000000000000000000103',#5,$,$,#16,(#17));
+#19=IFCBUILDING('1000000000000000000104',#5,'B',$,$,#15,$,$,.ELEMENT.,$,$,$);
+#20=IFCRELAGGREGATES('1000000000000000000105',#5,$,$,#17,(#19));
+#21=IFCBUILDINGSTOREY('1000000000000000000106',#5,'L1',$,$,#15,$,$,.ELEMENT.,3.0);
+#22=IFCRELAGGREGATES('1000000000000000000107',#5,$,$,#19,(#21));
+#23=IFCLOCALPLACEMENT(#15,#13);
+#24=IFCCARTESIANPOINT((0.,0.,3.0));
+#25=IFCAXIS2PLACEMENT3D(#24,#11,#12);
+#26=IFCLOCALPLACEMENT($,#25);
+#27=IFCCURTAINWALL('1000000000000000000108',#5,'CW-West',$,$,#26,$,$,.NOTDEFINED.);
+#28=IFCCARTESIANPOINT((2.0,0.0));
+#29=IFCAXIS2PLACEMENT2D(#28,$);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,'PlateProf',#29,4.0,0.08);
+#31=IFCEXTRUDEDAREASOLID(#30,#13,#11,2.8);
+#32=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#31));
+#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#34=IFCPLATE('1000000000000000000109',#5,'CW-Plate-1',$,$,#26,#33,$,.CURTAIN_PANEL.);
+#35=IFCRELAGGREGATES('1000000000000000000110',#5,$,$,#27,(#34));
+#36=IFCPROPERTYSINGLEVALUE('IsExternal',$,IFCBOOLEAN(.T.),$);
+#37=IFCPROPERTYSET('1000000000000000000111',#5,'Pset_CurtainWallCommon',$,(#36));
+#38=IFCRELDEFINESBYPROPERTIES('1000000000000000000112',#5,$,$,(#27),#37);
+#39=IFCCARTESIANPOINT((1.0,1.0,4.45));
+#40=IFCAXIS2PLACEMENT3D(#39,#11,#12);
+#41=IFCLOCALPLACEMENT($,#40);
+#42=IFCCARTESIANPOINT((0.,0.));
+#43=IFCAXIS2PLACEMENT2D(#42,$);
+#44=IFCRECTANGLEPROFILEDEF(.AREA.,'UpperCabProf',#43,1.2,0.35);
+#45=IFCEXTRUDEDAREASOLID(#44,#13,#11,0.65);
+#46=IFCSHAPEREPRESENTATION(#14,'Body','SweptSolid',(#45));
+#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));
+#48=IFCFURNISHINGELEMENT('1000000000000000000113',#5,'Upper Cabinet-Wall',$,$,#41,#47,$);
+#49=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000114',#5,$,$,(#27,#48),#21);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+
+    let mapped = nimer_ifc::read_ifc_with_meshes(ifc).expect("read curtain wall + cabinet ifc");
+    assert_eq!(mapped.document.building.walls.len(), 1);
+    let cw = &mapped.document.building.walls[0];
+    assert_eq!(cw.role.value, WallRole::Curtain);
+    assert!(cw.exterior.value);
+    assert!((cw.height.value - 2.8).abs() < 1e-2);
+    assert!(!mapped.meshes[&cw.id].is_empty());
+
+    // Round-trip preserves curtain wall entity and role.
+    let written = nimer_ifc::write_ifc(&mapped.document).expect("write round-trip ifc");
+    assert!(written.ifc_step.contains("IFCCURTAINWALL("));
+    let rt = nimer_ifc::read_ifc(&written.ifc_step).expect("re-read round-trip ifc");
+    assert_eq!(rt.document.building.walls.len(), 1);
+    assert_eq!(rt.document.building.walls[0].role.value, WallRole::Curtain);
+
+    // Wall-mounted upper cabinet keeps real sill elevation relative to storey (4.45 - 3.0 = 1.45 m)
+    // and real mesh-derived dimensions.
+    assert_eq!(mapped.document.building.fixtures.len(), 1);
+    let fx = &mapped.document.building.fixtures[0];
+    assert!((fx.sill_m - 1.45).abs() < 1e-3, "got sill_m={}", fx.sill_m);
+    assert!((fx.width - 1.2).abs() < 1e-3, "got width={}", fx.width);
+    assert!((fx.depth - 0.35).abs() < 1e-3, "got depth={}", fx.depth);
+    assert!((fx.height - 0.65).abs() < 1e-3, "got height={}", fx.height);
+
+    // Backwards-compatible serde: Fixture JSON without `sill_m` defaults to 0.0.
+    let mut val = serde_json::to_value(fx).expect("serialize fixture");
+    val.as_object_mut().unwrap().remove("sill_m");
+    let decoded: nimer_ifc::model::Fixture =
+        serde_json::from_value(val).expect("deserialize fixture without sill_m");
+    assert_eq!(decoded.sill_m, 0.0);
+}
