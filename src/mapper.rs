@@ -2715,40 +2715,80 @@ fn has_boolean_clipping(graph: &StepGraph, product: &StepEntity) -> bool {
     false
 }
 
+struct WallEndpoint {
+    id: Uuid,
+    storey: Uuid,
+    start: [f64; 2],
+    end: [f64; 2],
+    thickness: f64,
+}
+
 fn compute_wall_joins(walls: &mut [Wall], tol: f64) {
-    let endpoints: Vec<(Uuid, Uuid, [f64; 2], [f64; 2])> = walls
+    let endpoints: Vec<WallEndpoint> = walls
         .iter()
         .filter_map(|w| {
-            let s = w.axis.first()?.start_point();
-            let e = w.axis.last()?.end_point();
-            Some((w.id, w.storey, s, e))
+            let start = w.axis.first()?.start_point();
+            let end = w.axis.last()?.end_point();
+            Some(WallEndpoint {
+                id: w.id,
+                storey: w.storey,
+                start,
+                end,
+                thickness: w.thickness.value,
+            })
         })
         .collect();
 
     for (i, wall_i) in walls.iter_mut().enumerate() {
-        let Some(&(id_i, storey_i, s_i, e_i)) = endpoints.get(i) else {
+        let Some(wi) = endpoints.get(i) else {
             continue;
         };
-        let half_ti = 0.5 * wall_i.thickness.value + tol;
+        let len_i = (wi.end[0] - wi.start[0]).hypot(wi.end[1] - wi.start[1]);
+        let dir_i = if len_i > 1e-6 {
+            Some([
+                (wi.end[0] - wi.start[0]) / len_i,
+                (wi.end[1] - wi.start[1]) / len_i,
+            ])
+        } else {
+            None
+        };
         let mut joins = Vec::new();
 
-        for &(id_j, storey_j, s_j, e_j) in &endpoints {
-            if id_i == id_j || storey_i != storey_j {
+        for wj in &endpoints {
+            if wi.id == wj.id || wi.storey != wj.storey {
                 continue;
             }
-            for (end_tag, pt) in [(JoinEnd::Start, s_i), (JoinEnd::End, e_i)] {
-                let d_start = (pt[0] - s_j[0]).hypot(pt[1] - s_j[1]);
-                let d_end = (pt[0] - e_j[0]).hypot(pt[1] - e_j[1]);
-                if d_start <= half_ti || d_end <= half_ti {
+            let len_j = (wj.end[0] - wj.start[0]).hypot(wj.end[1] - wj.start[1]);
+            let parallel = match (dir_i, len_j > 1e-6) {
+                (Some(ui), true) => {
+                    let uj = [
+                        (wj.end[0] - wj.start[0]) / len_j,
+                        (wj.end[1] - wj.start[1]) / len_j,
+                    ];
+                    (ui[0] * uj[0] + ui[1] * uj[1]).abs() > 0.985
+                }
+                _ => false,
+            };
+            // Non-parallel butt/corner joins reach across both half-thicknesses;
+            // parallel walls only join when their endpoints actually meet within tol.
+            let reach = if parallel {
+                tol
+            } else {
+                0.5 * (wi.thickness + wj.thickness) + tol
+            };
+            for (end_tag, pt) in [(JoinEnd::Start, wi.start), (JoinEnd::End, wi.end)] {
+                let d_start = (pt[0] - wj.start[0]).hypot(pt[1] - wj.start[1]);
+                let d_end = (pt[0] - wj.end[0]).hypot(pt[1] - wj.end[1]);
+                if d_start <= reach || d_end <= reach {
                     joins.push(WallJoin {
                         at: end_tag,
-                        wall: id_j,
+                        wall: wj.id,
                         kind: JoinKind::L,
                     });
-                } else if point_to_segment_dist(pt, s_j, e_j) <= half_ti {
+                } else if !parallel && point_to_segment_dist(pt, wj.start, wj.end) <= reach {
                     joins.push(WallJoin {
                         at: end_tag,
-                        wall: id_j,
+                        wall: wj.id,
                         kind: JoinKind::T,
                     });
                 }
@@ -3468,15 +3508,24 @@ fn classify_fixture_kind(
         }
         return "bed_single".to_string();
     }
-    if has(&[
-        "sofa",
-        "couch",
-        "settee",
-        "loveseat",
-        "sectional",
-        "ספה",
-        "כורסה",
-    ]) {
+    if has(&["armchair", "כורסא", "כורסה"]) {
+        return "armchair".to_string();
+    }
+    let is_table_with_chairs = (lower.contains("table") || hay.contains("שולחן"))
+        && (lower.contains("w-chair")
+            || lower.contains("w/chair")
+            || lower.contains("with chair")
+            || lower.contains("with_chair")
+            || lower.contains("with-chair")
+            || hay.contains("עם כיסאות")
+            || hay.contains("עם כסאות"));
+    if !is_table_with_chairs
+        && has(&["chair", "stool", "כיסא", "כסא", "שרפרף"])
+        && !lower.contains("wheelchair")
+    {
+        return "chair".to_string();
+    }
+    if has(&["sofa", "couch", "settee", "loveseat", "sectional", "ספה"]) {
         return "sofa".to_string();
     }
     if has(&[
@@ -3507,7 +3556,10 @@ fn classify_fixture_kind(
     ]) {
         return "wardrobe".to_string();
     }
-    if has(&["table", "desk", "שולחן"]) {
+    if has(&["desk", "שולחן עבודה", "מכתבה"]) {
+        return "desk".to_string();
+    }
+    if has(&["table", "שולחן"]) {
         return if height <= 0.58 {
             "coffee_table".to_string()
         } else {

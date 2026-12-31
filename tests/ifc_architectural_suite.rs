@@ -2383,3 +2383,174 @@ END-ISO-10303-21;
         serde_json::from_value(val).expect("deserialize fixture without sill_m");
     assert_eq!(decoded.sill_m, 0.0);
 }
+
+#[test]
+fn fixture_classification_chairs_armchairs_desk_and_symmetric_wall_joins() {
+    let ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('chairs_and_joins.ifc','2026-12-31T00:00:00',(''),(''),'nimer-ifc','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('1000000000000000000201',#5,'P',$,$,$,$,(#10),#7);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#3=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#4=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#5=IFCOWNERHISTORY(#6,#6,$,.ADDED.,$,$,$,0);
+#6=IFCPERSONANDORGANIZATION($,$,$);
+#7=IFCUNITASSIGNMENT((#2,#3,#4));
+#8=IFCCARTESIANPOINT((0.,0.,0.));
+#9=IFCDIRECTION((0.,0.,1.));
+#10=IFCDIRECTION((1.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#8,#9,#10);
+#12=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#13=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#12,$,.MODEL_VIEW.,$);
+#14=IFCLOCALPLACEMENT($,#11);
+#15=IFCSITE('1000000000000000000202',#5,'Site',$,$,#14,$,$,.ELEMENT.,$,$,$,$,$);
+#16=IFCBUILDING('1000000000000000000203',#5,'Bldg',$,$,#14,$,$,.ELEMENT.,$,$,$);
+#17=IFCBUILDINGSTOREY('1000000000000000000204',#5,'Ground',$,$,#14,$,$,.ELEMENT.,0.);
+#18=IFCRELAGGREGATES('1000000000000000000205',#5,$,$,#1,(#15));
+#19=IFCRELAGGREGATES('1000000000000000000206',#5,$,$,#15,(#16));
+#20=IFCRELAGGREGATES('1000000000000000000207',#5,$,$,#16,(#17));
+#21=IFCCARTESIANPOINT((0.,0.));
+#22=IFCAXIS2PLACEMENT2D(#21,$);
+#23=IFCRECTANGLEPROFILEDEF(.AREA.,'Seat',#22,0.5,0.5);
+#24=IFCEXTRUDEDAREASOLID(#23,#11,#9,0.9);
+#25=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#24));
+#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+#27=IFCEXTRUDEDAREASOLID(#23,#11,#9,0.45);
+#28=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#27));
+#29=IFCPRODUCTDEFINITIONSHAPE($,$,(#28));
+#30=IFCFURNISHINGELEMENT('1000000000000000000210',#5,'Chair - Dining:1',$,$,#14,#26,$);
+#31=IFCFURNISHINGELEMENT('1000000000000000000211',#5,'Furniture_Chair_Viper:2',$,$,#14,#26,$);
+#32=IFCFURNISHINGELEMENT('1000000000000000000212',#5,'Bar Stool:3',$,$,#14,#26,$);
+#33=IFCFURNISHINGELEMENT('1000000000000000000213',#5,'\X2\05DB05D905E105D0\X0\ \X2\05D005D505DB05DC\X0\',$,$,#14,#26,$);
+#34=IFCFURNISHINGELEMENT('1000000000000000000214',#5,'Armchair Lounge',$,$,#14,#26,$);
+#35=IFCFURNISHINGELEMENT('1000000000000000000215',#5,'\X2\05DB05D505E805E105D4\X0\',$,$,#14,#26,$);
+#36=IFCFURNISHINGELEMENT('1000000000000000000216',#5,'Wheelchair Access',$,$,#14,#26,$);
+#37=IFCFURNISHINGELEMENT('1000000000000000000217',#5,'Furniture_Table_Dining_w-Chairs_Rectangular',$,$,#14,#26,$);
+#38=IFCFURNISHINGELEMENT('1000000000000000000218',#5,'Furniture_Desk:1525x762mm',$,$,#14,#26,$);
+#39=IFCFURNISHINGELEMENT('1000000000000000000219',#5,'\X2\05E905D505DC05D705DF\X0\ \X2\05E205D105D505D305D4\X0\',$,$,#14,#26,$);
+#40=IFCFURNISHINGELEMENT('1000000000000000000220',#5,'Work Table Tall',$,$,#14,#26,$);
+#41=IFCFURNISHINGELEMENT('1000000000000000000221',#5,'Side Table Low',$,$,#14,#29,$);
+#50=IFCCARTESIANPOINT((0.,0.,0.));
+#51=IFCAXIS2PLACEMENT3D(#50,#9,#10);
+#52=IFCLOCALPLACEMENT(#14,#51);
+#53=IFCPOLYLINE((#21,#54));
+#54=IFCCARTESIANPOINT((10.,0.));
+#55=IFCSHAPEREPRESENTATION(#13,'Axis','Curve2D',(#53));
+#56=IFCRECTANGLEPROFILEDEF(.AREA.,'W1',#22,10.,0.29);
+#57=IFCCARTESIANPOINT((5.,0.,0.));
+#58=IFCAXIS2PLACEMENT3D(#57,#9,#10);
+#59=IFCEXTRUDEDAREASOLID(#56,#58,#9,2.8);
+#60=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#59));
+#61=IFCPRODUCTDEFINITIONSHAPE($,$,(#55,#60));
+#62=IFCWALL('1000000000000000000230',#5,'NorthExt',$,$,#52,#61,$);
+#63=IFCCARTESIANPOINT((9.855,-0.145,0.));
+#64=IFCDIRECTION((0.,-1.,0.));
+#65=IFCAXIS2PLACEMENT3D(#63,#9,#64);
+#66=IFCLOCALPLACEMENT(#14,#65);
+#67=IFCCARTESIANPOINT((5.,0.));
+#68=IFCPOLYLINE((#21,#67));
+#69=IFCSHAPEREPRESENTATION(#13,'Axis','Curve2D',(#68));
+#70=IFCRECTANGLEPROFILEDEF(.AREA.,'W2',#22,5.,0.29);
+#71=IFCCARTESIANPOINT((2.5,0.,0.));
+#72=IFCAXIS2PLACEMENT3D(#71,#9,#10);
+#73=IFCEXTRUDEDAREASOLID(#70,#72,#9,2.8);
+#74=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#73));
+#75=IFCPRODUCTDEFINITIONSHAPE($,$,(#69,#74));
+#76=IFCWALL('1000000000000000000231',#5,'EastExt',$,$,#66,#75,$);
+#77=IFCCARTESIANPOINT((4.0,-0.145,0.));
+#78=IFCAXIS2PLACEMENT3D(#77,#9,#64);
+#79=IFCLOCALPLACEMENT(#14,#78);
+#80=IFCCARTESIANPOINT((4.,0.));
+#81=IFCPOLYLINE((#21,#80));
+#82=IFCSHAPEREPRESENTATION(#13,'Axis','Curve2D',(#81));
+#83=IFCRECTANGLEPROFILEDEF(.AREA.,'W3',#22,4.,0.095);
+#84=IFCCARTESIANPOINT((2.,0.,0.));
+#85=IFCAXIS2PLACEMENT3D(#84,#9,#10);
+#86=IFCEXTRUDEDAREASOLID(#83,#85,#9,2.8);
+#87=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#86));
+#88=IFCPRODUCTDEFINITIONSHAPE($,$,(#82,#87));
+#89=IFCWALL('1000000000000000000232',#5,'ThinPartn',$,$,#79,#88,$);
+#90=IFCCARTESIANPOINT((0.,-0.30,0.));
+#91=IFCAXIS2PLACEMENT3D(#90,#9,#10);
+#92=IFCLOCALPLACEMENT(#14,#91);
+#93=IFCPOLYLINE((#21,#54));
+#94=IFCSHAPEREPRESENTATION(#13,'Axis','Curve2D',(#93));
+#95=IFCRECTANGLEPROFILEDEF(.AREA.,'W4',#22,10.,0.29);
+#96=IFCEXTRUDEDAREASOLID(#95,#58,#9,2.8);
+#97=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#96));
+#98=IFCPRODUCTDEFINITIONSHAPE($,$,(#94,#97));
+#99=IFCWALL('1000000000000000000233',#5,'ParallelFurring',$,$,#92,#98,$);
+#100=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000240',#5,$,$,(#30,#31,#32,#33,#34,#35,#36,#37,#38,#39,#40,#41,#62,#76,#89,#99),#17);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+
+    let res = nimer_ifc::read_ifc(ifc).expect("read chairs and joins ifc");
+    let kind_of = |substr: &str| {
+        res.document
+            .building
+            .fixtures
+            .iter()
+            .find(|f| f.label.contains(substr))
+            .unwrap_or_else(|| panic!("missing fixture matching {substr}"))
+            .kind
+            .as_str()
+    };
+    assert_eq!(kind_of("Chair - Dining"), "chair");
+    assert_eq!(kind_of("Furniture_Chair_Viper"), "chair");
+    assert_eq!(kind_of("Bar Stool"), "chair");
+    assert_eq!(kind_of("כיסא אוכל"), "chair");
+    assert_eq!(kind_of("Armchair Lounge"), "armchair");
+    assert_eq!(kind_of("כורסה"), "armchair");
+    assert_eq!(kind_of("Wheelchair"), "ifcfurnishingelement");
+    assert_eq!(kind_of("Table_Dining_w-Chairs"), "dining_table");
+    assert_eq!(kind_of("Furniture_Desk"), "desk");
+    assert_eq!(kind_of("שולחן עבודה"), "desk");
+    assert_eq!(kind_of("Work Table Tall"), "dining_table");
+    assert_eq!(kind_of("Side Table Low"), "coffee_table");
+
+    let wall_of = |label: &str| {
+        res.document
+            .building
+            .walls
+            .iter()
+            .find(|w| w.label == label)
+            .unwrap_or_else(|| panic!("missing wall {label}"))
+    };
+    let north = wall_of("NorthExt");
+    let east = wall_of("EastExt");
+    let partn = wall_of("ThinPartn");
+    let parallel = wall_of("ParallelFurring");
+    assert!(
+        north
+            .joins
+            .iter()
+            .any(|j| j.wall == east.id && j.kind == nimer_ifc::model::JoinKind::L),
+        "NorthExt should L-join EastExt: {:?}",
+        north.joins
+    );
+    assert!(
+        east.joins
+            .iter()
+            .any(|j| j.wall == north.id && j.kind == nimer_ifc::model::JoinKind::L),
+        "EastExt should L-join NorthExt: {:?}",
+        east.joins
+    );
+    assert!(
+        partn
+            .joins
+            .iter()
+            .any(|j| j.wall == north.id && j.kind == nimer_ifc::model::JoinKind::T),
+        "ThinPartn should T-join NorthExt: {:?}",
+        partn.joins
+    );
+    assert!(
+        parallel.joins.iter().all(|j| j.wall != north.id),
+        "ParallelFurring must not spuriously join NorthExt: {:?}",
+        parallel.joins
+    );
+}
